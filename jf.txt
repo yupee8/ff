@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# File: __jf_v2.2.py
+"""
+jf v2.2 - jump to a folder by typing a code.
+
+Run:    python __jf_v2.2.py             (window)
+        python __jf_v2.2.py J31304v     (jump straight there)
+Needs:  Python 3.8+ with tkinter, nothing else.
+
+REVISION RULE: every revision shall increase the version inside the code (header,
+docstring, VERSION) AND in the filename. The version after x.9 is (x+1).1.
+
+* Jump rules: job number pattern = folder under base. With  J????? = {first3}/{job} , J31304 opens
+  base/J31/J31304 and J3A463 opens base/J3A/J3A463. ? is one letter or digit; the first fitting rule wins.
+  A longer group folder name (J31xxx, "J31 Jobs") also fits.
+* Job code: letters after the job number. With  c = customer , J31304c opens the job's customer folder,
+  and J31304c2100 the folder in it named 2100 (or "2100 ...", "2100_..."). Nothing to define per folder.
+* Several folders with the same number (2100, 2100_xxx): you are asked which one.
+* Revision: add .. for the latest Rev folder (0, 1, 2 ... then A, B, C ...), or .B for Rev.B.
+  J31304v2100..  J31304v2100.B   Both codes can be changed in Settings.
+  Folders may be named Rev.A / Rev.0, or just A / 0 (one letter, or one or two digits).
+* A job code path ending in ! takes no folder code after it (t = drawing/3D !).
+* Japanese folder names work (2100図面 is found by 2100); full-width and half-width are the same.
+* Shortcut: a word typed alone that opens its own folder (under base, or a full path).
+* Default rules: J31 jobs are in J30. Tools > Restore Default Rules puts the defaults back.
+* The folder is previewed while you type. Ctrl+Enter copies its path instead of opening it.
+  Esc clears, then minimises. "T" makes the window see-through.
+* Hotkey (Windows, Ctrl+Alt+J, set in Settings): brings jf to the front while it is running.
+* Menu: Tools > Settings, Tools > Open Data Folder.
+* Settings are edited in the app and kept in jf_data/settings.json next to this file.
+"""
+import ctypes
+import fnmatch
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import tkinter as tk
+import unicodedata
+from tkinter import filedialog, messagebox, ttk
+
+VERSION = "2.2"
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(APP_DIR, "jf_data")
+SETTINGS, ICON = os.path.join(DATA_DIR, "settings.json"), os.path.join(DATA_DIR, "icon.ico")
+DEFAULTS = {"base": r"C:\jo", "rev_latest": "..", "hotkey": "Ctrl+Alt+J", "rev_mark": ".", "job_codes": {"v": r"drawing\vendor", "c": r"drawing\checksheet", "t": r"drawing\3D !"}, "shortcuts": {}, "job_rules": {"J31???": r"J30\{job}", "J?????": r"{first3}\{job}"},
+            "on_top": False, "recent": [], "geometry": "480x320"}
+BG, PANEL, FIELD, BORDER = "#1e1f22", "#2b2d30", "#26282b", "#43454a"
+FG, MUTED, SEL, HOVER = "#dfe1e5", "#868a91", "#2b5797", "#3a3c41"
+
+
+def load():
+    cfg = json.loads(json.dumps(DEFAULTS))
+    try:
+        with open(SETTINGS, "rb") as f:
+            raw = f.read()
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = raw.decode("cp932")
+        cfg.update(json.loads(text))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError):      # a typo made by hand: keep a copy, never lose it
+        shutil.copy2(SETTINGS, SETTINGS + ".bad")
+        cfg["error"] = "settings.json could not be read; a copy is in settings.json.bad"
+    return cfg
+
+
+def save(cfg):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(SETTINGS + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({k: v for k, v in cfg.items() if k != "error"}, f, indent=2, ensure_ascii=False)
+    os.replace(SETTINGS + ".tmp", SETTINGS)
+
+
+def norm(text):
+    """How names are compared: full-width = half-width, capitals ignored."""
+    return unicodedata.normalize("NFKC", text).lower()
+
+
+def extends(char):
+    """True when char continues a code: 2100A does; 2100_x, 2100 図面 and 2100図面 do not."""
+    return char.isascii() and char.isalnum()
+
+
+def subfolders(folder):
+    try:
+        with os.scandir(folder) as it:
+            return sorted((e.name for e in it if e.is_dir()), key=str.lower)
+    except OSError:
+        return []
+
+
+def walk(start, path, loose=False):
+    """Follow path below start (* and ? allowed). Returns (folders reached, first part not found).
+    loose (when there is no exact name): a group folder may just start with the text (J31xxx); the last
+    folder may carry a description ("J31304 - Client") but not more letters or digits."""
+    found = [start]
+    parts = [p for p in path.replace("\\", "/").split("/") if p]
+    for i, part in enumerate(parts):
+        want, nxt = norm(part), []
+        wild = "*" in want or "?" in want
+        for folder in found:
+            if not wild and os.path.isdir(os.path.join(folder, part)):     # instant, however many folders
+                nxt.append(os.path.join(folder, part))
+                continue
+            for name in subfolders(folder):
+                low = norm(name)
+                if wild:
+                    fits = fnmatch.fnmatchcase(low, want.replace("[", "[[]"))
+                else:
+                    fits = low == want or (loose and low.startswith(want)
+                                           and (i < len(parts) - 1 or not extends(low[len(want)])))
+                if fits:
+                    nxt.append(os.path.join(folder, name))
+        if not nxt:
+            return found, part
+        found = nxt
+    return found, ""
+
+
+def find(cfg, code):
+    """(folders, message, exact) for a typed code."""
+    base, code = cfg["base"], unicodedata.normalize("NFKC", code).strip()
+    short = {norm(k): v for k, v in cfg["shortcuts"].items()}
+    if norm(code) in short:
+        path = os.path.normpath(short[norm(code)])
+        if os.path.isabs(path):
+            drive, rest = os.path.splitdrive(path)
+            hits, missing = walk(drive + os.sep, rest)
+        else:
+            hits, missing = walk(base, path)
+        return hits, "Not found: %s" % missing if missing else "", not missing
+    if not os.path.isdir(base):
+        return [], "Set the base folder in Settings", False
+    for pattern, template in cfg["job_rules"].items():
+        rx = "".join("[a-z0-9]" if c == "?" else re.escape(c) for c in pattern)
+        m = re.match(rx, code, re.I)
+        if m:
+            break
+    else:
+        return [], "No jump rule fits: %s" % code, False
+    job, tail = m.group(0), code[m.end():].lstrip(" ._-").lower()
+    target = re.sub(r"\{first(\d+)\}", lambda x: job[:int(x.group(1))], template).replace("{job}", job)
+    jobs, missing = walk(base, target, loose=True)
+    if missing:
+        return jobs, "'%s' does not exist in %s" % (missing, os.path.normpath(jobs[0])), False
+    if not tail:
+        return jobs, "", True
+    codes = {norm(k): v for k, v in cfg["job_codes"].items()}
+    key = max((k for k in codes if tail.startswith(k)), key=len, default="")
+    if not key:
+        return [], "Unknown code '%s'. Known: %s" % (tail, ", ".join(codes) or "none"), False
+    sub = tail[len(key):].lstrip(" ._-")          # the rest names a folder inside the code's folder
+    target = codes[key].strip()
+    if target.endswith("!"):                      # this folder only
+        if sub:
+            return [], "'%s' takes no folder code. Type %s%s" % (key, job, key), False
+        target = target.rstrip("! ")
+    full, near, missing = [], [], ""
+    for folder in jobs:
+        hits, lost = walk(folder, target)
+        if lost:
+            near, missing = near + hits, lost
+            continue
+        for hit in hits:
+            if not sub:
+                full.append(hit)
+                continue
+            below = [hit]
+            for part in filter(None, sub.replace("\\", "/").split("/")):
+                below = [os.path.join(f, n) for f in below for n in subfolders(f)
+                         if norm(n).startswith(part) and not extends(norm(n)[len(part):len(part) + 1])]
+                lost = part
+                if not below:
+                    break
+            if not below:
+                near, missing = near + [hit], lost
+            else:
+                full += below
+    if full:
+        return full, "", True
+    return near, "'%s' does not exist. Nearest folder:" % missing, False
+
+
+def split_rev(cfg, code):
+    """(code without the revision, revision asked): None = none, "" = the latest."""
+    code = unicodedata.normalize("NFKC", code).strip()
+    latest, mark = norm(cfg["rev_latest"]), norm(cfg["rev_mark"])
+    if norm(code) in (norm(k) for k in cfg["shortcuts"]):
+        return code, None
+    if latest and code.lower().endswith(latest.lower()):
+        return code[:-len(latest)].rstrip(), ""
+    m = mark and re.match(r"(.*?\S)\s*%s(\d+|[a-z]{1,2})$" % re.escape(mark), code, re.I)
+    return (m.group(1), m.group(2).lower()) if m else (code, None)
+
+
+def rev_dirs(folder, want):
+    """The Rev folder(s) inside folder for revision want ("" = the highest)."""
+    def rank(r):
+        return (0, int(r), "") if r.isdigit() else (1, len(r), r.lower())
+    found = []
+    for name in subfolders(folder):
+        m = re.match(r"(?:rev(?:[ ._-]+(\d+|[a-z]{1,2})|(\d+))(?![a-z0-9])|(\d{1,2}|[a-z])$)", unicodedata.normalize("NFKC", name), re.I)
+        if m:
+            found.append((rank(m.group(1) or m.group(2) or m.group(3)), os.path.join(folder, name)))
+    if not found:
+        return []
+    target = rank(want) if want else max(r for r, _ in found)
+    return [path for r, path in found if r == target]
+
+
+def open_folder(path):
+    if sys.platform == "win32":
+        os.startfile(path)
+    else:
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path])
+
+
+def write_icon(path):
+    """Dark "JF" icon in every size, as a classic bitmap .ico."""
+    images = []
+    for n in (16, 24, 32, 48, 64, 128, 256):
+        t, w, g, h = max(2, n // 8), n * 3 // 8, max(2, n // 12), n * 5 // 8
+        x, y, r, rim = (n - 2 * w - g) // 2, (n - h) // 2, max(1, n // 8), n // 32
+        f, mid = x + w + g, y + (h - t) // 2
+        boxes = [(x, y, w, t), (x + w - t, y, t, h), (x, y + h - t, w, t), (x, y + h - h // 3, t, h // 3),
+                 (f, y, t, h), (f, y, w, t), (f, mid, w - t // 2, t)]
+        pix = bytearray()
+        for py in reversed(range(n)):
+            dy = max(r - py, py - (n - 1 - r), 0)
+            for px in range(n):
+                dx = max(r - px, px - (n - 1 - r), 0)
+                if dx * dx + dy * dy > r * r:
+                    pix += bytes(4)
+                elif any(a <= px < a + bw and b <= py < b + bh for a, b, bw, bh in boxes):
+                    pix += b"\xff\xff\xff\xff"
+                elif rim and (min(px, py, n - 1 - px, n - 1 - py) < rim or dx * dx + dy * dy > (r - rim) ** 2):
+                    pix += b"\xfd\x8b\x3d\xff"
+                else:
+                    pix += b"\x1e\x1e\x1e\xff"
+        mask = bytes((n + 31) // 32 * 4 * n)
+        head = struct.pack("<IiiHHIIiiII", 40, n, n * 2, 1, 32, 0, len(pix) + len(mask), 0, 0, 0, 0)
+        images.append((n, head + pix + mask))
+    offset, out = 6 + 16 * len(images), [struct.pack("<HHH", 0, 1, len(images))]
+    for n, data in images:
+        out.append(struct.pack("<BBBBHHII", n % 256, n % 256, 0, 0, 1, 32, len(data), offset))
+        offset += len(data)
+    with open(path, "wb") as fh:
+        fh.write(b"".join(out + [d for _, d in images]))
+
+
+def dark_title(win):
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(ctypes.c_int(1)), 4)
+    except (AttributeError, OSError):
+        pass
+
+
+def parse_hotkey(text):
+    """"Ctrl+Alt+J" -> (modifier bits, virtual key) for Windows; None when not usable."""
+    *mods, key = [p.strip().upper() for p in text.split("+")]
+    bits = {"ALT": 1, "CTRL": 2, "SHIFT": 4, "WIN": 8}
+    if not mods or any(m not in bits for m in mods):
+        return None
+    if re.fullmatch(r"F([1-9]|1[0-2])", key):
+        vk = 0x6F + int(key[1:])
+    elif re.fullmatch(r"[A-Z0-9]", key):
+        vk = ord(key)
+    else:
+        return None
+    return sum(bits[m] for m in set(mods)), vk
+
+
+class Hotkey:
+    """A Windows-wide hotkey with its own listening thread; .pressed is set on each press."""
+    def __init__(self):
+        self.pressed, self.thread, self.tid = threading.Event(), None, 0
+
+    def start(self, text):
+        """(Re)register. Returns "" or why the hotkey is not active."""
+        self.stop()
+        if sys.platform != "win32" or not text:
+            return ""
+        parsed = parse_hotkey(text)
+        if not parsed:
+            return "Hotkey '%s' is not valid. Use e.g. Ctrl+Alt+J" % text
+        ready, ok = threading.Event(), []
+
+        def listen():
+            from ctypes import wintypes
+            user32, msg = ctypes.windll.user32, wintypes.MSG()
+            self.tid = ctypes.windll.kernel32.GetCurrentThreadId()
+            ok.append(user32.RegisterHotKey(None, 1, parsed[0] | 0x4000, parsed[1]))
+            ready.set()
+            while ok[0] and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == 0x312:                  # WM_HOTKEY
+                    self.pressed.set()
+            if ok[0]:
+                user32.UnregisterHotKey(None, 1)
+
+        self.thread = threading.Thread(target=listen, daemon=True)
+        self.thread.start()
+        ready.wait(2)
+        return "" if ok and ok[0] else "Hotkey %s is already used by another program" % text
+
+    def stop(self):
+        if self.thread and self.thread.is_alive():
+            ctypes.windll.user32.PostThreadMessageW(self.tid, 0x12, 0, 0)     # WM_QUIT
+            self.thread.join(1)
+        self.thread = None
+
+
+class App:
+    def __init__(self, root, cfg):
+        self.root, self.cfg, self.rows = root, cfg, []
+        self.copying, self.pending, self.hotkey = False, None, Hotkey()
+        root.title("jf v" + VERSION)
+        root.geometry(cfg["geometry"])
+        root.minsize(380, 240)
+        root.configure(bg=BG)
+        st = ttk.Style()
+        st.theme_use("clam")
+        st.configure("TButton", background=PANEL, foreground=FG, bordercolor=BORDER, lightcolor=PANEL, darkcolor=PANEL)
+        st.map("TButton", background=[("active", SEL)])
+        st.configure("TEntry", fieldbackground=FIELD, foreground=FG, insertcolor=FG, bordercolor=BORDER)
+
+        top = tk.Frame(root, bg=BG)
+        top.pack(fill="x", pady=(0, 6))
+        m = self.top_menu(top, "File")
+        m.add_command(label="Exit", command=self.close)
+        m = self.top_menu(top, "Tools")
+        m.add_command(label="Settings\u2026", command=self.settings)
+        m.add_command(label="Restore Default Rules", command=self.restore_rules)
+        m.add_separator()
+        m.add_command(label="Open Data Folder", command=self.open_data_folder)
+        m = self.top_menu(top, "Help")
+        m.add_command(label="About", command=lambda: messagebox.showinfo(
+            "About", "jf v%s\nJump to a folder by typing a code." % VERSION, parent=root))
+        self.on_top = tk.BooleanVar(value=cfg["on_top"])
+        tk.Checkbutton(top, text="Always on Top", variable=self.on_top, command=self.topmost, bg=BG, fg=FG,
+                       selectcolor=FIELD, activebackground=BG, activeforeground=FG, bd=0,
+                       highlightthickness=0).pack(side="right", padx=6)
+        row = tk.Frame(root, bg=BG)
+        row.pack(fill="x", padx=8)
+        self.code = tk.StringVar()
+        self.entry = ttk.Entry(row, textvariable=self.code, font=("Segoe UI", 14))
+        self.entry.pack(side="left", fill="x", expand=True)
+        ttk.Button(row, text="Go", command=self.go).pack(side="left", padx=(6, 0))
+        st.configure("On.TButton", background=SEL, foreground=FG)
+        self.glass = tk.IntVar(value=0)
+        self.glass_btn = ttk.Button(row, text="T", width=2, command=self.glass_menu)
+        self.glass_btn.pack(side="left", padx=(6, 0))
+        self.status = tk.Label(root, bg=BG, fg=MUTED, anchor="w")
+        self.status.pack(fill="x", padx=8, pady=4)
+        self.status.configure(justify="left")           # long paths wrap instead of being cut off
+        self.status.bind("<Configure>", lambda e: self.status.configure(wraplength=e.width - 8))
+        self.list = tk.Listbox(root, bg=FIELD, fg=FG, selectbackground=SEL, bd=0, highlightthickness=0,
+                               activestyle="none")
+        self.list.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.entry.bind("<Return>", lambda e: self.go())
+        self.entry.bind("<Control-Return>", lambda e: self.go(copy=True))
+        self.entry.bind("<Escape>", self.escape)
+        self.entry.bind("<Down>", lambda e: (self.list.focus_set(), self.list.activate(0),
+                                             self.list.selection_set(0)))
+        self.list.bind("<Control-Return>", lambda e: (setattr(self, "copying", True), self.pick()))
+        self.code.trace_add("write", self.typed)
+        for key in ("<Return>", "<Double-Button-1>"):
+            self.list.bind(key, lambda e: self.pick())
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        dark_title(root)
+        self.topmost()
+        self.show_recent()
+        if cfg.get("error"):
+            self.status.configure(text=cfg["error"])
+        root.after(100, self.entry.focus_force)
+        problem = self.hotkey.start(cfg["hotkey"])
+        if problem:
+            self.status.configure(text=problem)
+        self.poll_hotkey()
+
+    def poll_hotkey(self):
+        if self.hotkey.pressed.is_set():
+            self.hotkey.pressed.clear()
+            self.summon()
+        self.root.after(150, self.poll_hotkey)
+
+    def summon(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.update_idletasks()
+        try:
+            user32 = ctypes.windll.user32
+            user32.SetForegroundWindow(user32.GetParent(self.root.winfo_id()))
+        except (AttributeError, OSError):
+            pass
+        self.entry.focus_force()
+        self.entry.select_range(0, "end")
+
+    def escape(self, _event=None):
+        if not self.code.get():
+            return self.root.iconify()
+        self.code.set("")
+        self.show_recent()
+
+    def glass_menu(self):
+        """How see-through the window is, as with "T" in the File List Editor."""
+        menu = getattr(self, "_glass_pop", None)
+        if menu is None:
+            menu = self._glass_pop = tk.Menu(self.root, tearoff=0, bg=PANEL, fg=FG, activebackground=SEL,
+                                             activeforeground="#ffffff", selectcolor=FG)
+            for pct in [0] + list(range(90, 0, -10)):
+                menu.add_radiobutton(label="%d%%" % pct if pct else "Off (solid)", value=pct,
+                                     variable=self.glass, command=self.set_glass)
+        b = self.glass_btn
+        menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+
+    def set_glass(self):
+        pct = self.glass.get()
+        self.root.attributes("-alpha", 1.0 - pct / 100.0)
+        self.glass_btn.configure(style="On.TButton" if pct else "TButton")
+
+    def typed(self, *_):
+        if self.pending:
+            self.root.after_cancel(self.pending)
+        self.pending = self.root.after(250, self.preview)
+
+    def resolve(self, code):
+        """(folders, message, exact, revision still to apply) for a code, without opening anything."""
+        plain, rev = split_rev(self.cfg, code)
+        hits, message, exact = find(self.cfg, plain)
+        if not exact or rev is None:
+            return hits, message, exact, None
+        if len(hits) > 1:                         # several 2100 folders: ask first, then the revision
+            return hits, message, True, rev
+        found = rev_dirs(hits[0], rev)
+        if not found:
+            what = "Rev." + rev.upper() if rev else "A Rev folder"
+            return hits, "%s does not exist in %s" % (what, hits[0]), False, None
+        return found, "", True, None
+
+    def preview(self):
+        self.pending, self.copying = None, False
+        code = self.code.get().strip()
+        if not code:
+            return self.show_recent()
+        hits, message, exact, rev = self.resolve(code)
+        if exact:
+            message = "Enter opens, Ctrl+Enter copies" if len(hits) == 1 else "%d folders match" % len(hits)
+        elif message.startswith("No jump rule"):
+            message = "Keep typing\u2026"
+        self.fill([(p, lambda p=p: self.choose(p, rev, code)) for p in hits], message)
+
+    def top_menu(self, bar, text):
+        """A word on the menu row that drops its menu below it, as in the File List Editor."""
+        lb = tk.Label(bar, text=text, bg=BG, fg=FG, padx=9, pady=3)
+        lb.pack(side="left")
+        menu = tk.Menu(lb, tearoff=0, bg=PANEL, fg=FG, activebackground=SEL, activeforeground="#ffffff",
+                       bd=0, relief="flat")
+        state = {"open": False}
+
+        def closed(_ev=None):
+            if state["open"]:
+                state["open"] = False
+                lb.configure(bg=BG)
+
+        def popup(_ev=None):
+            state["open"] = True
+            lb.configure(bg=SEL)
+            lb.update_idletasks()
+            try:
+                menu.tk_popup(lb.winfo_rootx(), lb.winfo_rooty() + lb.winfo_height())
+            finally:
+                menu.grab_release()
+                if sys.platform == "win32":        # there tk_popup blocks until the menu closes
+                    closed()
+
+        lb.bind("<Enter>", lambda e: None if state["open"] else lb.configure(bg=HOVER))
+        lb.bind("<Leave>", lambda e: None if state["open"] else lb.configure(bg=BG))
+        lb.bind("<Button-1>", popup)
+        menu.bind("<Unmap>", closed)
+        return menu
+
+    def restore_rules(self):
+        if messagebox.askyesno("jf", "Replace your jump rules and job codes with the defaults?\n"
+                               "The base folder and shortcuts stay.", parent=self.root):
+            keys = ("job_rules", "job_codes", "rev_latest", "rev_mark")
+            self.cfg.update(json.loads(json.dumps({k: DEFAULTS[k] for k in keys})))
+            save(self.cfg)
+            self.status.configure(text="Default rules restored")
+
+    def open_data_folder(self):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            open_folder(DATA_DIR)
+        except OSError as ex:
+            self.status.configure(text="Cannot open: %s" % ex)
+
+    def topmost(self):
+        self.root.attributes("-topmost", self.on_top.get())
+        self.cfg["on_top"] = self.on_top.get()
+        save(self.cfg)
+
+    def fill(self, rows, message):
+        """rows: (text, action) for the list."""
+        self.rows = rows
+        self.list.delete(0, "end")
+        for text, _ in rows:
+            self.list.insert("end", text)
+        self.status.configure(text=message)
+
+    def show_recent(self):
+        self.fill([(c, lambda c=c: (self.code.set(c), self.go(self.copying))) for c in self.cfg["recent"]],
+                  "Type a code and press Enter")
+
+    def choose(self, folder, rev, code):
+        """Open folder, or the asked revision inside it."""
+        if rev is not None:
+            found = rev_dirs(folder, rev)
+            if not found:
+                return self.fill([(folder, lambda: self.jump(folder, code))], "%s does not exist in %s"
+                                 % ("Rev." + rev.upper() if rev else "A Rev folder", folder))
+            if len(found) > 1:
+                return self.fill([(p, lambda p=p: self.jump(p, code)) for p in found],
+                                 "Several folders are that Rev. Pick one:")
+            folder = found[0]
+        self.jump(folder, code)
+
+    def jump(self, path, code):
+        done, self.copying = "Copied " if self.copying else "Opened ", False
+        if done == "Copied ":
+            self.root.clipboard_clear()
+            self.root.clipboard_append(path)
+        else:
+            try:
+                open_folder(path)
+            except OSError as ex:
+                return self.status.configure(text="Cannot open: %s" % ex)
+        self.cfg["recent"] = [code] + [c for c in self.cfg["recent"] if c.lower() != code.lower()][:9]
+        save(self.cfg)
+        self.show_recent()
+        self.status.configure(text=done + path)
+        self.entry.select_range(0, "end")
+
+    def go(self, copy=False):
+        if self.pending:
+            self.root.after_cancel(self.pending)
+            self.pending = None
+        code = self.code.get().strip()
+        if not code:
+            return
+        self.copying = copy
+        hits, message, exact, rev = self.resolve(code)
+        if exact and len(hits) == 1:
+            return self.jump(hits[0], code)
+        self.fill([(p, lambda p=p: self.choose(p, rev, code)) for p in hits],
+                  message or "%d folders match. Pick one:" % len(hits))
+
+    def pick(self):
+        sel = self.list.curselection()
+        if sel:
+            self.rows[sel[0]][1]()
+            self.entry.focus_set()
+
+    def settings(self):
+        win = tk.Toplevel(self.root, bg=BG, padx=10, pady=10)
+        win.title("jf settings")
+        win.transient(self.root)
+
+        def label(text):
+            tk.Label(win, text=text, bg=BG, fg=FG, anchor="w").pack(fill="x", pady=(8, 2))
+
+        def box(codes):
+            t = tk.Text(win, width=60, height=4, bg=FIELD, fg=FG, insertbackground=FG, bd=0, undo=True)
+            t.insert("1.0", "\n".join("%s = %s" % x for x in codes.items()))
+            t.pack(fill="both", expand=True)
+            return t
+
+        label("Base folder")
+        row = tk.Frame(win, bg=BG)
+        row.pack(fill="x")
+        base = tk.StringVar(value=self.cfg["base"])
+        ttk.Entry(row, textvariable=base).pack(side="left", fill="x", expand=True)
+
+        def browse():
+            chosen = filedialog.askdirectory(parent=win, initialdir=base.get() or None)
+            if chosen:
+                base.set(os.path.normpath(chosen))
+        ttk.Button(row, text="Browse", command=browse).pack(side="left", padx=(6, 0))
+        label("Jump rules:  pattern = folder inside base  (? = one character, {first3}, {job})")
+        rules = box(self.cfg["job_rules"])
+        label("Job codes, one per line:  code = subfolder inside the job  (end with ! = no 2100 code)")
+        jobs = box(self.cfg["job_codes"])
+        label("Shortcuts, typed alone:  word = folder (inside base, or a full path)")
+        short = box(self.cfg["shortcuts"])
+
+        line = tk.Frame(win, bg=BG)
+        line.pack(fill="x", pady=(8, 0))
+        revs = {}
+        for key, text in (("rev_latest", "Latest Rev code"), ("rev_mark", "Rev mark, as in 2100.B")):
+            tk.Label(line, text=text, bg=BG, fg=FG).pack(side="left")
+            revs[key] = tk.StringVar(value=self.cfg[key])
+            ttk.Entry(line, textvariable=revs[key], width=5).pack(side="left", padx=(4, 16))
+
+        keys = tk.Frame(win, bg=BG)
+        keys.pack(fill="x", pady=(8, 0))
+        tk.Label(keys, text="Hotkey (empty = off)", bg=BG, fg=FG).pack(side="left")
+        hotkey = tk.StringVar(value=self.cfg["hotkey"])
+        ttk.Entry(keys, textvariable=hotkey, width=16).pack(side="left", padx=4)
+
+        def ok():
+            tables = []
+            for t in (rules, jobs, short):
+                table = {}
+                for line in t.get("1.0", "end").splitlines():
+                    if line.strip():
+                        key, eq, path = (s.strip() for s in line.replace("\uff1d", "=").partition("="))
+                        if not (key and eq and path):
+                            return messagebox.showwarning("jf", "Use  code = folder :\n" + line, parent=win)
+                        if t is rules and "*" in key:
+                            return messagebox.showwarning("jf", "Use ? (one character) in a jump rule, not * :\n"
+                                                          + line, parent=win)
+                        table[key] = path.strip('"')
+                tables.append(table)
+            self.cfg.update(base=base.get().strip().strip('"'), job_rules=tables[0], job_codes=tables[1],
+                            shortcuts=tables[2])
+            self.cfg.update({k: v.get().strip() or DEFAULTS[k] for k, v in revs.items()})
+            self.cfg["hotkey"] = hotkey.get().strip()
+            save(self.cfg)
+            win.destroy()
+            self.show_recent()
+            problem = self.hotkey.start(self.cfg["hotkey"])
+            if problem:
+                self.status.configure(text=problem)
+
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", pady=(10, 0))
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(bar, text="Save", command=ok).pack(side="right", padx=6)
+        dark_title(win)
+        win.grab_set()
+
+    def close(self):
+        self.cfg["geometry"] = self.root.geometry()
+        save(self.cfg)
+        self.hotkey.stop()
+        self.root.destroy()
+
+
+def main():
+    cfg = load()
+    code = " ".join(sys.argv[1:]).strip()
+    if code:
+        plain, rev = split_rev(cfg, code)
+        hits, _, exact = find(cfg, plain)
+        if exact and len(hits) == 1:
+            found = hits if rev is None else rev_dirs(hits[0], rev)
+            if len(found) == 1:                   # otherwise the window says why, or asks which
+                return open_folder(found[0])
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("jf")
+        except (AttributeError, OSError):
+            pass
+    root = tk.Tk()
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        if not os.path.isfile(ICON):
+            write_icon(ICON)
+        if sys.platform == "win32":
+            root.iconbitmap(default=ICON)
+    except (OSError, tk.TclError):
+        pass
+    app = App(root, cfg)
+    if code:
+        app.code.set(code)
+        app.go()
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
