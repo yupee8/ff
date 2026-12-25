@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# File: __jf_v2.2.py
+# File: __jf_v2.4.py
 """
-jf v2.2 - jump to a folder by typing a code.
+jf v2.4 - jump to a folder by typing a code.
 
-Run:    python __jf_v2.2.py             (window)
-        python __jf_v2.2.py J31304v     (jump straight there)
+Run:    python __jf_v2.4.py             (window)
+        python __jf_v2.4.py J31304v     (jump straight there)
 Needs:  Python 3.8+ with tkinter, nothing else.
 
 REVISION RULE: every revision shall increase the version inside the code (header,
 docstring, VERSION) AND in the filename. The version after x.9 is (x+1).1.
 
-* Jump rules: job number pattern = folder under base. With  J????? = {first3}/{job} , J31304 opens
-  base/J31/J31304 and J3A463 opens base/J3A/J3A463. ? is one letter or digit; the first fitting rule wins.
-  A longer group folder name (J31xxx, "J31 Jobs") also fits.
+* Job folders are found by themselves, in the base folder or in any folder directly inside it.
+  The folders inside where you land are listed; pick one to open it.
+* Jump rules: job number pattern = where it is. J????? = *\\{job} means "any folder". ? is one
+  letter or digit; the first fitting rule wins.
 * Job code: letters after the job number. With  c = customer , J31304c opens the job's customer folder,
   and J31304c2100 the folder in it named 2100 (or "2100 ...", "2100_..."). Nothing to define per folder.
 * Several folders with the same number (2100, 2100_xxx): you are asked which one.
@@ -23,7 +24,7 @@ docstring, VERSION) AND in the filename. The version after x.9 is (x+1).1.
 * A job code path ending in ! takes no folder code after it (t = drawing/3D !).
 * Japanese folder names work (2100図面 is found by 2100); full-width and half-width are the same.
 * Shortcut: a word typed alone that opens its own folder (under base, or a full path).
-* Default rules: J31 jobs are in J30. Tools > Restore Default Rules puts the defaults back.
+* Tools > Restore Default Rules puts the defaults back.
 * The folder is previewed while you type. Ctrl+Enter copies its path instead of opening it.
   Esc clears, then minimises. "T" makes the window see-through.
 * Hotkey (Windows, Ctrl+Alt+J, set in Settings): brings jf to the front while it is running.
@@ -44,11 +45,11 @@ import tkinter as tk
 import unicodedata
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = "2.2"
+VERSION = "2.4"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "jf_data")
 SETTINGS, ICON = os.path.join(DATA_DIR, "settings.json"), os.path.join(DATA_DIR, "icon.ico")
-DEFAULTS = {"base": r"C:\jo", "rev_latest": "..", "hotkey": "Ctrl+Alt+J", "rev_mark": ".", "job_codes": {"v": r"drawing\vendor", "c": r"drawing\checksheet", "t": r"drawing\3D !"}, "shortcuts": {}, "job_rules": {"J31???": r"J30\{job}", "J?????": r"{first3}\{job}"},
+DEFAULTS = {"base": r"C:\jo", "rev_latest": "..", "hotkey": "Ctrl+Alt+J", "rev_mark": ".", "job_codes": {"v": r"drawing\vendor", "c": r"drawing\checksheet", "t": r"drawing\3D !"}, "shortcuts": {}, "job_rules": {"J?????": r"*\{job}"},
             "on_top": False, "recent": [], "geometry": "480x320"}
 BG, PANEL, FIELD, BORDER = "#1e1f22", "#2b2d30", "#26282b", "#43454a"
 FG, MUTED, SEL, HOVER = "#dfe1e5", "#868a91", "#2b5797", "#3a3c41"
@@ -125,6 +126,17 @@ def walk(start, path, loose=False):
     return found, ""
 
 
+def find_job(base, job):
+    """The job folder wherever it is: directly in base, or in any folder inside base."""
+    places = [base] + [os.path.join(base, n) for n in subfolders(base)]
+    exact = [os.path.join(p, job) for p in places if os.path.isdir(os.path.join(p, job))]
+    if exact:                                        # quick: nothing had to be listed
+        return exact
+    want = norm(job)                                 # "J31304 - Client" and the like
+    return [os.path.join(p, n) for p in places for n in subfolders(p)
+            if norm(n).startswith(want) and not extends(norm(n)[len(want):len(want) + 1])]
+
+
 def find(cfg, code):
     """(folders, message, exact) for a typed code."""
     base, code = cfg["base"], unicodedata.normalize("NFKC", code).strip()
@@ -147,10 +159,12 @@ def find(cfg, code):
     else:
         return [], "No jump rule fits: %s" % code, False
     job, tail = m.group(0), code[m.end():].lstrip(" ._-").lower()
-    target = re.sub(r"\{first(\d+)\}", lambda x: job[:int(x.group(1))], template).replace("{job}", job)
-    jobs, missing = walk(base, target, loose=True)
-    if missing:
-        return jobs, "'%s' does not exist in %s" % (missing, os.path.normpath(jobs[0])), False
+    target = template.replace("{job}", job)
+    jobs, missing = ([], job) if "*" in target else walk(base, target, loose=True)
+    if missing:                                      # not where a rule says: look everywhere
+        jobs = find_job(base, job)
+    if not jobs:
+        return [], "'%s' does not exist under %s" % (job.upper(), base), False
     if not tail:
         return jobs, "", True
     codes = {norm(k): v for k, v in cfg["job_codes"].items()}
@@ -363,9 +377,16 @@ class App:
         self.status.pack(fill="x", padx=8, pady=4)
         self.status.configure(justify="left")           # long paths wrap instead of being cut off
         self.status.bind("<Configure>", lambda e: self.status.configure(wraplength=e.width - 8))
-        self.list = tk.Listbox(root, bg=FIELD, fg=FG, selectbackground=SEL, bd=0, highlightthickness=0,
+        holder = tk.Frame(root, bg=BG)
+        holder.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.list = tk.Listbox(holder, bg=FIELD, fg=FG, selectbackground=SEL, bd=0, highlightthickness=0,
                                activestyle="none")
-        self.list.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        st.configure("Vertical.TScrollbar", background=BORDER, troughcolor=PANEL, arrowcolor=FG,
+                     bordercolor=PANEL, lightcolor=BORDER, darkcolor=BORDER)
+        scroll = ttk.Scrollbar(holder, orient="vertical", command=self.list.yview)
+        scroll.pack(side="right", fill="y")          # many folders: the rest are further down
+        self.list.configure(yscrollcommand=scroll.set)
+        self.list.pack(side="left", fill="both", expand=True)
         self.entry.bind("<Return>", lambda e: self.go())
         self.entry.bind("<Control-Return>", lambda e: self.go(copy=True))
         self.entry.bind("<Escape>", self.escape)
@@ -453,8 +474,10 @@ class App:
         if not code:
             return self.show_recent()
         hits, message, exact, rev = self.resolve(code)
+        if len(hits) == 1:
+            return self.show_inside(hits[0], "Enter opens, Ctrl+Enter copies" if exact else message, code)
         if exact:
-            message = "Enter opens, Ctrl+Enter copies" if len(hits) == 1 else "%d folders match" % len(hits)
+            message = "%d folders match" % len(hits)
         elif message.startswith("No jump rule"):
             message = "Keep typing\u2026"
         self.fill([(p, lambda p=p: self.choose(p, rev, code)) for p in hits], message)
@@ -521,13 +544,19 @@ class App:
         self.fill([(c, lambda c=c: (self.code.set(c), self.go(self.copying))) for c in self.cfg["recent"]],
                   "Type a code and press Enter")
 
+    def show_inside(self, folder, message, code):
+        """List the folders inside folder; picking one opens it."""
+        names = subfolders(folder)
+        self.fill([(n, lambda p=os.path.join(folder, n): self.jump(p, code)) for n in names],
+                  "%s\n%d folders in %s" % (message, len(names), os.path.normpath(folder)))
+
     def choose(self, folder, rev, code):
         """Open folder, or the asked revision inside it."""
         if rev is not None:
             found = rev_dirs(folder, rev)
             if not found:
-                return self.fill([(folder, lambda: self.jump(folder, code))], "%s does not exist in %s"
-                                 % ("Rev." + rev.upper() if rev else "A Rev folder", folder))
+                return self.show_inside(folder, "%s does not exist" % ("Rev." + rev.upper() if rev else "A Rev folder"),
+                                        code)
             if len(found) > 1:
                 return self.fill([(p, lambda p=p: self.jump(p, code)) for p in found],
                                  "Several folders are that Rev. Pick one:")
@@ -546,8 +575,7 @@ class App:
                 return self.status.configure(text="Cannot open: %s" % ex)
         self.cfg["recent"] = [code] + [c for c in self.cfg["recent"] if c.lower() != code.lower()][:9]
         save(self.cfg)
-        self.show_recent()
-        self.status.configure(text=done + path)
+        self.show_inside(path, done + path, code)
         self.entry.select_range(0, "end")
 
     def go(self, copy=False):
@@ -561,6 +589,8 @@ class App:
         hits, message, exact, rev = self.resolve(code)
         if exact and len(hits) == 1:
             return self.jump(hits[0], code)
+        if len(hits) == 1:                        # not found: show what there is
+            return self.show_inside(hits[0], message, code)
         self.fill([(p, lambda p=p: self.choose(p, rev, code)) for p in hits],
                   message or "%d folders match. Pick one:" % len(hits))
 
@@ -595,7 +625,7 @@ class App:
             if chosen:
                 base.set(os.path.normpath(chosen))
         ttk.Button(row, text="Browse", command=browse).pack(side="left", padx=(6, 0))
-        label("Jump rules:  pattern = folder inside base  (? = one character, {first3}, {job})")
+        label("Jump rules:  pattern = folder inside base  (? = one character, {job}, * = any folder)")
         rules = box(self.cfg["job_rules"])
         label("Job codes, one per line:  code = subfolder inside the job  (end with ! = no 2100 code)")
         jobs = box(self.cfg["job_codes"])
