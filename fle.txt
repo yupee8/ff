@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# File: __fle_v1.5.py
+# File: __fle_v1.6.py
 """
-__fle_v1.5.py - File List Editor v1.5
+__fle_v1.6.py - File List Editor v1.6
 An "Everything" (voidtools) style file list editor in Python.
 
-Run:      python __fle_v1.5.py            (or pythonw to hide the console)
-          python __fle_v1.5.py list.efu   (open a saved list in a tab)
+Run:      python __fle_v1.6.py            (or pythonw to hide the console)
+          python __fle_v1.6.py list.efu   (open a saved list in a tab)
 Needs:    Python 3.8+ with tkinter.
 Optional: pip install tkinterdnd2   (drag & drop; the app offers to install it)
 
@@ -50,11 +50,11 @@ The version after x.9 is (x+1).1: 1.9 -> 2.1, 2.9 -> 3.1 (never x.10 or x.0).
     Load... fills the box from any txt file (nothing is saved until Save or Run). The "Words not found"
     window has Save As... (writes the remaining words - found in none of the selected PDFs - to any file)
     and Use as Word List (makes them the saved list; the old one is kept as words_to_squares_previous.txt).
-  - Find Symbols / Find Tags by Author: asks for the author(s) of the reference annotations (any type, one per
+  - Find Symbols / Find Tags by Subject: asks for the subject(s) of the reference annotations (any type, one per
     line, remembered). Symbols: the vector graphics under them get squares, text is ignored. Tags: the text
     under them becomes a pattern you can edit (# digit, @ letter) and every match is highlighted. References
     in any selected PDF apply to all of them. "+ Text to Contents" also writes the text under every
-    reference and found mark into its comment. New marks get the author "<author> found".
+    reference and found mark into its comment. New marks get the subject "<subject> found".
 * Move rows between tabs: drag the selected rows onto another tab's header (it lights up) and release. Only the
   list entries move: nothing is copied or pasted, the files on disk are untouched, and Refresh will not bring
   them back to the first tab. Dragging out of the window to other programs works as before.
@@ -119,10 +119,10 @@ COVER_SCRIPT = os.path.join(DATA_DIR, "Cover.ps1")
 HISTORY_FILE = os.path.join(DATA_DIR, "history.csv")
 PRESETS_FILE = os.path.join(DATA_DIR, "regex_presets.json")
 WORDS_FILE = os.path.join(DATA_DIR, "words_to_squares.txt")      # the saved list for Words to Squares
-AUTHORS_FILE = os.path.join(DATA_DIR, "find_authors.txt")       # reference authors last typed
+SUBJECTS_FILE = os.path.join(DATA_DIR, "find_subjects.txt")       # reference subjects last typed
 WORDS_PREV_FILE = os.path.join(DATA_DIR, "words_to_squares_previous.txt")   # the list before "Use as Word List"
 TXT_TYPES = [("Text files", "*.txt"), ("All files", "*.*")]
-VERSION = "1.5"
+VERSION = "1.6"
 EPOCH_DIFF = 11644473600       # seconds between 1601-01-01 and 1970-01-01 (FILETIME)
 EFU_HEADER = "Filename,Size,Date Modified,Date Created,Attributes"
 # look of the squares made by "Words to Squares" only (Acrobat's property names; width 0 = no border;
@@ -1486,7 +1486,7 @@ def squares_for_words(path, words, backup=None):
 def page_segments(page):
     """Every line and curve of the page's vector graphics as (kind, points as complex numbers). Text is not included."""
     out = []
-    for d in page.get_cdrawings():
+    for d in page.get_drawings():
         colours = tuple(tuple(round(v, 2) for v in d[k]) if d.get(k) else None for k in ("color", "fill"))
         for it in d["items"]:
             if it[0] in ("l", "c"):
@@ -1524,11 +1524,11 @@ def find_symbol(segs, template, turned=False, tol=SYMBOL_TOL):
     def chord(pts):
         return abs(pts[-1] - pts[0])
 
-    longest = sorted((t for t in template if chord(t[1]) > 3 * tol), key=lambda t: -chord(t[1]))[:12]
+    longest = sorted((t for t in template if chord(t[1]) > 0.1), key=lambda t: -chord(t[1]))[:12]
     if not longest:
         return []
     # start from the template segment that has the fewest look-alikes on this page
-    anchor, cands = min(((t, [p for p in kinds.get(t[0], ()) if abs(chord(p) - chord(t[1])) <= 2 * tol])
+    anchor, cands = min(((t, [p for p in kinds.get(t[0], ()) if chord(p) > 0.05 and abs(chord(p) - chord(t[1])) <= 2 * tol])
                          for t in longest), key=lambda x: len(x[1]))
     pts = [p for _, t in template for p in t]
     lo = complex(min(p.real for p in pts), min(p.imag for p in pts))
@@ -1588,11 +1588,22 @@ def tag_regex(pattern):
     return re.compile(r"(?<!\w)%s(?!\w)" % body, re.I)
 
 
-def reference_annots(pdfs, authors, tags=False):
-    """The annotations (any type) by one of `authors` in the PDFs, each with what is under it: its text (tags)
-    or its vector graphics. Returns (references, authors seen, files that could not be read)."""
+def point_inside(rect, p):
+    return rect.x0 <= p.real <= rect.x1 and rect.y0 <= p.imag <= rect.y1
+
+
+def describe_error(ex):
+    """The error with the place it came from."""
+    import traceback
+    at = traceback.extract_tb(ex.__traceback__)[-1]
+    return "%s: %s (in %s, line %d)" % (type(ex).__name__, ex, at.name, at.lineno)
+
+
+def reference_annots(pdfs, subjects, tags=False):
+    """The annotations (any type) by one of `subjects` in the PDFs, each with what is under it: its text (tags)
+    or its vector graphics. Returns (references, subjects seen, files that could not be read)."""
     fitz = load_fitz()
-    want = {a.casefold() for a in authors}
+    want = {a.casefold() for a in subjects}
     refs, seen, bad = [], set(), []
     for path in pdfs:
         try:
@@ -1601,7 +1612,7 @@ def reference_annots(pdfs, authors, tags=False):
                 for page in doc:
                     notes = []
                     for a in page.annots():
-                        who = a.info["title"].strip()
+                        who = a.info["subject"].strip()
                         seen.add(who)
                         if who.casefold() in want:
                             notes.append({"areas": annot_areas(a), "who": who, "box": fitz.Rect(a.rect), "colours": a.colors,
@@ -1619,22 +1630,23 @@ def reference_annots(pdfs, authors, tags=False):
                             if ref["text"]:
                                 refs.append(ref)
                             continue
-                        m = max(1.5, 0.12 * min(box.width, box.height))   # a symbol may stick out a little
-                        area = box + (-m, -m, m, m)
-                        template = [t for t in content
-                                    if all(area.x0 <= p.real <= area.x1 and area.y0 <= p.imag <= area.y1 for p in t[1])]
+                        side = min(box.width, box.height)
+                        near, far = (box + (-m, -m, m, m) for m in (max(1.5, 0.12 * side), max(3, 0.35 * side)))
+                        template = [t for t in content       # its middle in the square, its ends not far outside
+                                    if point_inside(near, (t[1][0] + t[1][-1]) / 2)
+                                    and all(point_inside(far, p) for p in t[1])]
                         if template:
                             ref["template"] = template
                             refs.append(ref)
             finally:
                 doc.close()
         except Exception as ex:
-            bad.append("%s: %s" % (os.path.basename(path), ex))
+            bad.append("%s: %s" % (os.path.basename(path), describe_error(ex)))
     return refs, seen, bad
 
 
 def add_mark(doc, page, rect, ref, text=None):
-    """A Highlight (text given) or a Square that looks like the reference; its author is "<author> found"."""
+    """A Highlight (text given) or a Square that looks like the reference; its subject is "<subject> found"."""
     stroke = list(ref["colours"].get("stroke") or [])
     fill = list(ref["colours"].get("fill") or [])
     info = ref["info"]
@@ -1653,8 +1665,8 @@ def add_mark(doc, page, rect, ref, text=None):
     else:
         a = page.add_highlight_annot(rect)
         a.set_colors(stroke=stroke or fill or [1, 1, 0])
-    a.set_info(content=info.get("content", "") if text is None else text, title=ref["who"] + " found",
-               subject=info.get("subject", ""))
+    a.set_info(content=info.get("content", "") if text is None else text, title=info.get("title", ""),
+               subject=ref["who"] + " found")
     a.update()
     if text is None and not width and fill:                          # no border: remove PyMuPDF's hairline
         ap = int(doc.xref_get_key(a.xref, "AP/N")[1].split()[0])
@@ -1713,16 +1725,16 @@ def mark_matches(path, refs, backup=None, turned=False):
         doc.close()
 
 
-def authored_text_to_contents(path, authors, backup=None):
-    """Put the text under every reference annotation (by `authors`) and every "<author> found" mark into its
+def subject_text_to_contents(path, subjects, backup=None):
+    """Put the text under every reference annotation (by `subjects`) and every "<subject> found" mark into its
     Contents; a mark with no text under it is left alone. Returns how many were changed."""
     fitz = load_fitz()
-    want = {w.casefold() for a in authors for w in (a, a + " found")}
+    want = {w.casefold() for a in subjects for w in (a, a + " found")}
     doc = fitz.open(path)
     try:
         done = 0
         for page in doc:
-            notes = [a for a in page.annots() if a.info["title"].strip().casefold() in want]
+            notes = [a for a in page.annots() if a.info["subject"].strip().casefold() in want]
             words = page.get_text("words") if notes else []
             for a in notes:
                 areas = annot_areas(a)
@@ -1787,13 +1799,13 @@ SQUARE_ACTIONS = ((14, "Text to Contents", "squares_to_contents", {}),
                   (17, "Text to Contents (Empty Only, Lines with -)", "squares_to_contents",
                    {"only_empty": True, "line_sep": "-"}),
                   (18, "Words to Squares...", "words_to_squares", {}),
-                  (30, "Find Symbols by Author...", "find_by_author", {}),
-                  (31, "Find Symbols by Author (Rotated + Mirrored)...", "find_by_author", {"turned": True}),
-                  (32, "Find Tags by Author (Any Angle)...", "find_by_author", {"tags": True}),
-                  (33, "Find Symbols + Text to Contents...", "find_by_author", {"contents": True}),
-                  (34, "Find Symbols + Text to Contents (Rotated + Mirrored)...", "find_by_author",
+                  (30, "Find Symbols by Subject...", "find_by_subject", {}),
+                  (31, "Find Symbols by Subject (Rotated + Mirrored)...", "find_by_subject", {"turned": True}),
+                  (32, "Find Tags by Subject (Any Angle)...", "find_by_subject", {"tags": True}),
+                  (33, "Find Symbols + Text to Contents...", "find_by_subject", {"contents": True}),
+                  (34, "Find Symbols + Text to Contents (Rotated + Mirrored)...", "find_by_subject",
                    {"turned": True, "contents": True}),
-                  (35, "Find Tags + Text to Contents (Any Angle)...", "find_by_author", {"tags": True, "contents": True}))
+                  (35, "Find Tags + Text to Contents (Any Angle)...", "find_by_subject", {"tags": True, "contents": True}))
 
 HISTORY_COLUMNS = ("Time", "Action", "File", "Destination", "Tab", "Note")
 _LOG_ROWS, _LOG_LOCK = [], threading.Lock()
@@ -5293,31 +5305,31 @@ class App:
 
         self._square_job("Words to squares", pdfs, one, report)
 
-    def find_by_author(self, tags=False, turned=False, contents=False):
-        """Ask for the author(s) of the reference annotations, then mark every copy of their vector symbols
+    def find_by_subject(self, tags=False, turned=False, contents=False):
+        """Ask for the subject(s) of the reference annotations, then mark every copy of their vector symbols
         (tags=False) or every tag with the same pattern (tags=True) in the selected PDFs."""
         pdfs = self._square_ready()
         if not pdfs:
             return
         title = "Find Tags" if tags else "Find Symbols"
-        saved = "\n".join(load_words(AUTHORS_FILE))
-        text = TextBoxDialog(self.root, title, "Author of the reference annotation(s), one per line:",
+        saved = "\n".join(load_words(SUBJECTS_FILE))
+        text = TextBoxDialog(self.root, title, "Subject of the reference annotation(s), one per line:",
                              saved + "\n" if saved else "", ok="Next" if tags else "Run").show()
         if text is None:
             return
-        authors = clean_words(text)
-        if not authors:
-            return self.flash("%s: no author entered" % title)
+        subjects = clean_words(text)
+        if not subjects:
+            return self.flash("%s: no subject entered" % title)
         try:
-            save_words(authors, AUTHORS_FILE)
+            save_words(subjects, SUBJECTS_FILE)
         except OSError:
             pass                                                     # only means it is not remembered
-        refs, seen, bad = reference_annots(pdfs, authors, tags)
-        missing = [a for a in authors if a.casefold() not in {x.casefold() for x in seen}]
+        refs, seen, bad = reference_annots(pdfs, subjects, tags)
+        missing = [a for a in subjects if a.casefold() not in {x.casefold() for x in seen}]
         if missing or not refs:
-            why = ("No annotation by: %s" % ", ".join(missing) if missing else
-                   "There is no %s under the annotation(s) by %s." % ("text" if tags else "vector graphic", ", ".join(authors)))
-            return messagebox.showwarning(APP, "%s\n\nAuthors in the selected PDFs: %s%s" % (
+            why = ("No annotation with subject: %s" % ", ".join(missing) if missing else
+                   "There is no %s under the annotation(s) with subject %s." % ("text" if tags else "vector graphic", ", ".join(subjects)))
+            return messagebox.showwarning(APP, "%s\n\nSubjects in the selected PDFs: %s%s" % (
                 why, ", ".join(sorted(x for x in seen if x)) or "none", "\n\n" + "\n".join(bad[:5]) if bad else ""),
                 parent=self.root)
         if tags:
@@ -5334,15 +5346,25 @@ class App:
                 return self.flash("Find Tags: no pattern")
 
         def one(p, backup):
-            added, already = mark_matches(p, refs, backup, turned)
-            filled = authored_text_to_contents(p, authors, backup) if contents else 0
+            try:
+                added, already = mark_matches(p, refs, backup, turned)
+                filled = subject_text_to_contents(p, subjects, backup) if contents else 0
+            except Exception as ex:
+                raise RuntimeError(describe_error(ex))
             note = "ok: %d marks added, %d already marked" % (added, already)
             return note + (", %d filled with text" % filled if contents else ""), added + filled > 0, added
 
         def report(extras):
-            self.flash("%s: %d marks added" % (title, sum(n or 0 for n in extras.values())), 9000)
+            total = sum(n or 0 for n in extras.values())
+            self.flash("%s: %d marks added" % (title, total), 9000)
+            if not total and not tags:
+                messagebox.showinfo(APP, "Nothing new was marked.\n\nLines and curves in your sample(s): %s\nA copy "
+                                    "needs all of them, at the same size and colour." %
+                                    ", ".join(str(len(r["template"])) for r in refs), parent=self.root)
 
-        self._square_job(title + " by author" + (" (rotated + mirrored)" if turned else "") + (" + text to contents" if contents else ""),
+        if bad:
+            messagebox.showwarning(APP, "Could not read:\n\n" + "\n".join(bad[:5]), parent=self.root)
+        self._square_job(title + " by subject" + (" (rotated + mirrored)" if turned else "") + (" + text to contents" if contents else ""),
                          pdfs, one, report)
 
     def open_history(self):
