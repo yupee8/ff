@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- __OV_v2.6.html -->
 <html lang="en"><head><meta charset="utf-8">
 <title>OV – drawing overlay</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -661,7 +662,7 @@ const plan=v=>async w=>{const c=newC(w,w*.7),x=c.getContext('2d'),k=w/1400;x.sca
 g('demo').onclick=async()=>{for(const[k,v]of[['A',0],['B',1]]){const L=S[k];L.render=plan(v);L.name='demo plan '+(v?'New':'Old');L.page=1;L.pages=1}T=T0();clearP();await rl('A')};
 const ABOUT_PURPOSE="This application was developed solely as a personal programming exercise for learning and testing purposes. It is not intended for public release, distribution, redistribution, or use by others.";
 const ABOUT_WARNING="The author, J, assumes no responsibility or liability for any data loss, system damage, or other consequences arising from the execution or use of this software. If you are not the author, do not proceed. Close the application and delete all associated files immediately. Unauthorized access, use, copying, modification, reproduction, or redistribution of this software, in whole or in part, is strictly prohibited.";
-const REV='2.5';document.title='OV v'+REV;document.getElementById('ver').textContent=document.title;g('rev').textContent='Rev '+REV;g('abr').textContent=REV;g('abp').textContent=ABOUT_PURPOSE;g('abw').textContent=ABOUT_WARNING;
+const REV='2.6';document.title='OV v'+REV;document.getElementById('ver').textContent=document.title;g('rev').textContent='Rev '+REV;g('abr').textContent=REV;g('abp').textContent=ABOUT_PURPOSE;g('abw').textContent=ABOUT_WARNING;
 const hasF=e=>e.dataTransfer.types.includes('Files'),mark=t=>{document.querySelectorAll('.drop').forEach(n=>n.classList.remove('drop'));t?.classList.add('drop')};
 const dz=vp.appendChild(document.createElement('div'));dz.id='dz';dz.hidden=true;dz.innerHTML='<div data-k="A">Drop as Old</div><div data-k="B">Drop as New</div>';
 addEventListener('pointerdown',()=>dz.hidden=true);
