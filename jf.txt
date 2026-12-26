@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# File: __jf_v2.4.py
+# File: __jf_v2.5.py
 """
-jf v2.4 - jump to a folder by typing a code.
+jf v2.5 - jump to a folder by typing a code.
 
-Run:    python __jf_v2.4.py             (window)
-        python __jf_v2.4.py J31304v     (jump straight there)
+Run:    python __jf_v2.5.py             (window)
+        python __jf_v2.5.py J31304v     (jump straight there)
 Needs:  Python 3.8+ with tkinter, nothing else.
 
 REVISION RULE: every revision shall increase the version inside the code (header,
@@ -21,6 +21,8 @@ docstring, VERSION) AND in the filename. The version after x.9 is (x+1).1.
 * Revision: add .. for the latest Rev folder (0, 1, 2 ... then A, B, C ...), or .B for Rev.B.
   J31304v2100..  J31304v2100.B   Both codes can be changed in Settings.
   Folders may be named Rev.A / Rev.0, or just A / 0 (one letter, or one or two digits).
+* Sub levels: v = drawing\\vendor [3-4,3] means 3 or 4 characters pick a folder, then 3 more pick one
+  inside it: J31304v2100150. Add a number per extra level. A space or / between levels also works.
 * A job code path ending in ! takes no folder code after it (t = drawing/3D !).
 * Japanese folder names work (2100図面 is found by 2100); full-width and half-width are the same.
 * Shortcut: a word typed alone that opens its own folder (under base, or a full path).
@@ -45,11 +47,11 @@ import tkinter as tk
 import unicodedata
 from tkinter import filedialog, messagebox, ttk
 
-VERSION = "2.4"
+VERSION = "2.5"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(APP_DIR, "jf_data")
 SETTINGS, ICON = os.path.join(DATA_DIR, "settings.json"), os.path.join(DATA_DIR, "icon.ico")
-DEFAULTS = {"base": r"C:\jo", "rev_latest": "..", "hotkey": "Ctrl+Alt+J", "rev_mark": ".", "job_codes": {"v": r"drawing\vendor", "c": r"drawing\checksheet", "t": r"drawing\3D !"}, "shortcuts": {}, "job_rules": {"J?????": r"*\{job}"},
+DEFAULTS = {"base": r"C:\jo", "rev_latest": "..", "hotkey": "Ctrl+Alt+J", "rev_mark": ".", "job_codes": {"v": r"drawing\vendor [3-4,3]", "c": r"drawing\checksheet [3-4,3]", "t": r"drawing\3D !"}, "shortcuts": {}, "job_rules": {"J?????": r"*\{job}"},
             "on_top": False, "recent": [], "geometry": "480x320"}
 BG, PANEL, FIELD, BORDER = "#1e1f22", "#2b2d30", "#26282b", "#43454a"
 FG, MUTED, SEL, HOVER = "#dfe1e5", "#868a91", "#2b5797", "#3a3c41"
@@ -137,6 +139,23 @@ def find_job(base, job):
             if norm(n).startswith(want) and not extends(norm(n)[len(want):len(want) + 1])]
 
 
+def inside(folders, code):
+    """Folders inside any of folders named code, or code followed by a description."""
+    return [os.path.join(f, n) for f in folders for n in subfolders(f)
+            if norm(n).startswith(code) and not extends(norm(n)[len(code):len(code) + 1])]
+
+
+def cuts(text, widths):
+    """Ways to cut text into one code per level; the last piece may be short (still being typed)."""
+    low, high = widths[0]
+    if len(text) <= high:
+        yield [text]
+    if len(widths) > 1:
+        for w in range(min(high, len(text) - 1), low - 1, -1):
+            for rest in cuts(text[w:], widths[1:]):
+                yield [text[:w]] + rest
+
+
 def find(cfg, code):
     """(folders, message, exact) for a typed code."""
     base, code = cfg["base"], unicodedata.normalize("NFKC", code).strip()
@@ -177,30 +196,37 @@ def find(cfg, code):
         if sub:
             return [], "'%s' takes no folder code. Type %s%s" % (key, job, key), False
         target = target.rstrip("! ")
-    full, near, missing = [], [], ""
+    widths = []
+    spec = re.search(r"\[([\d\s,\-]+)\]$", target)           # [3-4,3] = characters per sub level
+    if spec:
+        target = target[:spec.start()].strip()
+        widths = [(int(x), int(y or x)) for x, y in re.findall(r"(\d+)(?:\s*-\s*(\d+))?", spec.group(1))]
+    typed = [p for p in re.split(r"[\s/\\]+", sub) if p]
+    options = [typed]
+    if widths and len(typed) == 1:
+        options = list(cuts(typed[0], widths)) or [typed]
+    full, near = [], []                                # near: (levels found, folder, code not found)
     for folder in jobs:
         hits, lost = walk(folder, target)
         if lost:
-            near, missing = near + hits, lost
+            near += [(-1, hit, lost) for hit in hits]
             continue
         for hit in hits:
-            if not sub:
-                full.append(hit)
-                continue
-            below = [hit]
-            for part in filter(None, sub.replace("\\", "/").split("/")):
-                below = [os.path.join(f, n) for f in below for n in subfolders(f)
-                         if norm(n).startswith(part) and not extends(norm(n)[len(part):len(part) + 1])]
-                lost = part
-                if not below:
-                    break
-            if not below:
-                near, missing = near + [hit], lost
-            else:
-                full += below
+            for option in options:
+                below = [hit]
+                for depth, part in enumerate(option):
+                    found = inside(below, part)
+                    if not found:
+                        near += [(depth, f, part) for f in below]
+                        break
+                    below = found
+                else:
+                    full += below
     if full:
-        return full, "", True
-    return near, "'%s' does not exist. Nearest folder:" % missing, False
+        return list(dict.fromkeys(full)), "", True
+    deepest = max(depth for depth, _, _ in near)
+    near = [(f, part) for depth, f, part in near if depth == deepest]
+    return list(dict.fromkeys(f for f, _ in near)), "'%s' does not exist. Nearest folder:" % near[0][1], False
 
 
 def split_rev(cfg, code):
@@ -627,7 +653,7 @@ class App:
         ttk.Button(row, text="Browse", command=browse).pack(side="left", padx=(6, 0))
         label("Jump rules:  pattern = folder inside base  (? = one character, {job}, * = any folder)")
         rules = box(self.cfg["job_rules"])
-        label("Job codes, one per line:  code = subfolder inside the job  (end with ! = no 2100 code)")
+        label("Job codes, one per line:  code = subfolder inside the job  ([3-4,3] = characters per level, ! = none)")
         jobs = box(self.cfg["job_codes"])
         label("Shortcuts, typed alone:  word = folder (inside base, or a full path)")
         short = box(self.cfg["shortcuts"])
