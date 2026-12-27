@@ -1,0 +1,86 @@
+<# :
+@echo off
+rem shred_v1.2.cmd - shred files at once, NO confirmation: random name, overwrite once, delete.
+rem Drag files onto it, run it from Send To or File List Editor, or double-click it and pick files.
+rem History: shred_history.csv, in the same folder as this script
+setlocal EnableDelayedExpansion
+set "SHRED_CL=!cmdcmdline!"
+setlocal DisableDelayedExpansion
+set "SHRED_SELF=%~f0"
+set N=1000
+:next
+if "%~1"=="" goto run
+set /a N+=1
+set "SHRED_ARG%N%=%~f1"
+shift
+goto next
+:run
+powershell -NoProfile -STA -ExecutionPolicy Bypass -Command "iex (Get-Content -Raw -LiteralPath $env:SHRED_SELF)"
+exit
+#>
+$log = [IO.Path]::Combine([IO.Path]::GetDirectoryName($env:SHRED_SELF), 'shred_history.csv')
+$script:problem = $false
+
+function Note($action, $path, $why) {                # show it and add it to the history file
+    $colour = if ($action -eq 'Shredded') { 'Gray' } else { $script:problem = $true; 'Yellow' }
+    Write-Host "${action}: $path $why" -ForegroundColor $colour
+    try {
+        [pscustomobject]@{ Time = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'; Action = $action; Path = $path; Note = $why } |
+            Export-Csv -LiteralPath $log -Append -NoTypeInformation -Encoding UTF8 -ErrorAction Stop
+    } catch { $script:problem = $true; Write-Host "  not logged (is $log open?)" -ForegroundColor Yellow }
+}
+
+function Refusal($f) {
+    if (-not $f) { return 'not found, or it is a folder' }
+    if ($f.LinkType -or ($f.Attributes -band 1024)) { return 'it is a link' }
+    if ($f.IsReadOnly) { return 'it is read-only' }
+    foreach ($s in $env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData) {
+        if ($s -and $f.FullName.StartsWith("$s\", 'OrdinalIgnoreCase')) { return 'it is in a Windows or program folder' }
+    }
+}
+
+# An unquoted name with these gets cut into pieces by cmd, and a piece could be another file: shred nothing
+$line = $env:SHRED_CL -replace '^.*?\s/c\s+"(.*)"\s*$', '$1'
+if (($line -replace '"[^"]*"') -match '[&^,;=]') {
+    Note 'SKIPPED' ($line -replace '^\s*"[^"]*"\s*') '(nothing shredded: a name with & ^ , ; or = was cut apart)'
+    $null = Read-Host 'Double-click the script and pick the files instead. Press Enter'; exit
+}
+
+$paths = @(Get-ChildItem env:SHRED_ARG* | Sort-Object Name | ForEach-Object Value)
+if (-not $paths) {                                   # double-clicked: pick the files
+    Add-Type -AssemblyName System.Windows.Forms
+    $d = New-Object System.Windows.Forms.OpenFileDialog -Property @{ Multiselect = $true
+        Title = 'Pick files to shred - Open shreds them at once' }
+    if ($d.ShowDialog() -ne 'OK') { exit }
+    $paths = $d.FileNames
+}
+
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$buf = New-Object byte[] 1MB
+foreach ($p in $paths) {
+    $f = if (Test-Path -LiteralPath $p -PathType Leaf) { Get-Item -LiteralPath $p -Force }
+    $why = Refusal $f
+    if ($why) { Note 'SKIPPED' $p "($why)"; continue }
+    $p = $f.FullName
+    $tmp = [IO.Path]::Combine([IO.Path]::GetDirectoryName($p), [guid]::NewGuid().ToString('N').Substring(0, 16))
+    try {
+        [IO.File]::Move($p, $tmp)                    # fails, changing nothing, while a program holds the file
+        $s = [IO.File]::Open($tmp, 'Open', 'Write', 'None')     # in place: the old data is written over
+        try {
+            for ($left = $s.Length; $left -gt 0; $left -= $n) {
+                $n = [int][Math]::Min($left, $buf.Length)
+                $rng.GetBytes($buf)
+                $s.Write($buf, 0, $n)
+            }
+            $s.Flush($true)
+            $s.SetLength(0)
+        } finally { $s.Dispose() }
+        [IO.File]::Delete($tmp)                      # no Recycle Bin
+        Note 'Shredded' $p ''
+    } catch {
+        $note = if ([IO.File]::Exists($tmp)) { " (the file is left as $tmp)" }
+        Note 'FAILED' $p "- $($_.Exception.Message)$note"
+    }
+}
+# all went well: close by itself; otherwise stay open to be read
+if ($script:problem) { $null = Read-Host "`nSee the yellow lines. Press Enter" } else { Start-Sleep -Seconds 2 }
