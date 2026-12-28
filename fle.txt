@@ -24,9 +24,6 @@ The version after x.9 is (x+1).1: 1.9 -> 2.1, 2.9 -> 3.1 (never x.10 or x.0).
   right-click menu, a file in a subfolder shows in a submenu of that name; py names starting with _ are
   hidden (helper files). cmd: .cmd / .bat, get the selected paths. py: .py, shown for PDFs, get the PDF paths as
   sys.argv[1:], after each PDF is copied to pdf_backups as <name>_b.pdf.
-* Shred files (right-click): overwrites once with random data, renames and deletes. Cannot be undone.
-  Shift+right-click on a folder also offers Shred folders and subfolders. SSDs, USB sticks, cloud
-  versions and backup copies can still hold the data.
 * The path at the bottom can be selected and copied.
 * Ctrl+X cuts (Esc cancels): Ctrl+V then moves the files, here or in Explorer.
 * Ctrl+V (Windows) copies the files on the clipboard into the folder of the selected
@@ -75,8 +72,6 @@ The version after x.9 is (x+1).1: 1.9 -> 2.1, 2.9 -> 3.1 (never x.10 or x.0).
   folder "fle_data" next to this .py file. Delete it to reset.
 * Refresh (button / F5): updates sizes and dates, removes items whose file was deleted
   and adds new files that appeared in the folders you added with a "subfolders" drop option.
-* Shred as text (right-click): the same checks, but random letters and digits over the contents and a
-  random name, then deleted (no Recycle Bin). Untick "Delete the files afterwards" to keep it as .txt.
 * Set Date Modified (Edit menu or right-click): now, or a typed date. Old dates are kept in history.csv.
 * Delete Empty Folders (Tools menu, or right-click a folder): lists folders with no file at any depth in the
   selected folders (or one you pick); click to keep any. Removed for good (no Recycle Bin), logged.
@@ -1303,14 +1298,6 @@ def python_exe():
     return exe if tail.lower() == "pythonw.exe" and os.path.isfile(exe) else sys.executable
 
 
-SHRED_ID = 90                                # native-menu ids: 90 files, 91 folders, 92 text
-
-
-def is_link(st):
-    """Symlink, junction or other reparse point (from os.lstat): never followed, never shredded."""
-    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
-
-
 def shred_refusal(path, folder=False):
     """Why this path must not be shredded ("" = it may be)."""
     def norm(p):
@@ -1329,67 +1316,6 @@ def shred_refusal(path, folder=False):
         if any(inside(x, p) for x in system + [norm(os.path.expanduser("~")), norm(APP_DIR), norm(DATA_DIR)]):
             return "it is, or holds, a protected folder"
     return ""
-
-
-TEXT_BYTES = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 \n" * 4     # any byte -> text
-
-
-def shred_file(path, text=False, delete=True):
-    """Overwrite a file once with random data, under a random name, then delete it. text: the data is
-    random letters and digits. delete=False keeps it, named .txt. Returns the random path. Raises OSError,
-    leaving the file untouched, for protected, linked, read-only and in-use files."""
-    st = os.lstat(path)
-    why = shred_refusal(path)
-    if is_link(st) or not stat.S_ISREG(st.st_mode):
-        why = "it is a link or not a regular file"
-    elif getattr(st, "st_file_attributes", 0) & 1 or not st.st_mode & stat.S_IWRITE:
-        why = "it is read-only"
-    elif st.st_nlink > 1:
-        why = "it has other hard links"
-    if why:
-        raise OSError(why)
-    tmp = os.path.join(os.path.dirname(path), os.urandom(8).hex() + ("" if delete else ".txt"))
-    os.rename(path, tmp)                     # fails, changing nothing, while a program holds the file
-    try:
-        f = open(tmp, "r+b")
-    except OSError:
-        os.rename(tmp, path)
-        raise
-    try:
-        with f:
-            left = st.st_size
-            while left:
-                n = min(left, 1 << 20)
-                f.write(os.urandom(n).translate(TEXT_BYTES if text else None))
-                left -= n
-            f.flush()
-            os.fsync(f.fileno())
-            if delete:
-                f.truncate(0)
-        if delete:
-            os.remove(tmp)
-    except OSError as ex:
-        raise OSError("%s (the file is left as %s)" % (ex, tmp))
-    return tmp
-
-
-def shred_scan(folder):
-    """(files, folders deepest first, number of links left alone, bytes), never following links."""
-    files, dirs, links, size, todo = [], [], 0, 0, [folder]
-    while todo:
-        d = todo.pop()
-        dirs.append(d)
-        with os.scandir(d) as it:
-            for e in it:
-                st = os.lstat(e.path)
-                if is_link(st):
-                    links += 1
-                elif stat.S_ISDIR(st.st_mode):
-                    todo.append(e.path)
-                else:
-                    files.append(e.path)
-                    size += st.st_size
-    return files, dirs[::-1], links, size
 
 
 JUNK_FILES = {"thumbs.db", "desktop.ini", ".ds_store"}
@@ -4720,7 +4646,6 @@ class App:
                 return
             menu = self.row_menu
             self._list_scripts(menu)
-            self._list_shred(menu, ev.state & 1)
             menu.entryconfigure("Delete Empty Folders\u2026",
                                 state="normal" if any(e.is_dir for e in self.selected()) else "disabled")
         else:
@@ -4758,9 +4683,6 @@ class App:
         ours.append((80, "Set Date Modified\u2026", 0))
         if any(e.is_dir for e in self.selected()):
             ours.append((81, "Delete Empty Folders\u2026", 0))
-        shred = self._shred_items(ev.state & 1)
-        if shred:
-            ours += [(0, None, 0)] + [(c, label, 0) for c, label, _ in shred]
         try:
             owner = _winapi().GetParent(self.root.winfo_id())
             cid = shell_popup(owner, ev.x_root, ev.y_root, paths, ours)
@@ -4775,7 +4697,6 @@ class App:
         actions.update({i: lambda f=method, k=kw: getattr(self, f)(**k) for i, _, method, kw in SQUARE_ACTIONS})
         actions.update(runs)
         actions.update({80: self.set_date, 81: self.delete_empty_folders})
-        actions.update({c: fn for c, _, fn in shred})
         if cid in actions:
             actions[cid]()
         elif HASH_ID <= cid <= HASH_ID + len(HASHES):
@@ -5045,30 +4966,6 @@ class App:
             self.refresh(quiet=True)
         watch()
 
-    # ------------------------------------------------------------ shredder
-    def _shred_items(self, shift):
-        """(menu id, label, command) for the selection; folders are offered only with Shift."""
-        sel, items = self.selected(), []
-        if any(not e.is_dir for e in sel):
-            items.append((SHRED_ID, "Shred files\u2026", self.shred_files))
-            items.append((SHRED_ID + 2, "Shred as text\u2026", self.shred_text))
-        if shift and any(e.is_dir for e in sel):
-            items.append((SHRED_ID + 1, "Shred folders and subfolders\u2026", self.shred_folders))
-        return items
-
-    def _list_shred(self, menu, shift):
-        """Refill the shred entries at the bottom of the row menu."""
-        old = getattr(menu, "_shred", 0)
-        if old:
-            end = menu.index("end")
-            menu.delete(end - old + 1, end)
-        items = self._shred_items(shift)
-        if items:
-            menu.add_separator()
-            for _, label, fn in items:
-                menu.add_command(label=label, command=fn)
-        menu._shred = len(items) + 1 if items else 0
-
     # ------------------------------------------------------------------ date modified, empty folders
     def _log_each(self, action, rows):
         """One history row per (path, new value, note), however many there are."""
@@ -5224,54 +5121,6 @@ class App:
         self.flash("Deleted %d empty folder(s)" % len(gone))
         self._report_failed(failed)
 
-    def _shred_paths(self):
-        paths = [e.path for e in self.selected() if not e.is_dir and os.path.lexists(e.path)]
-        if not paths:
-            self.flash("Select at least one file that exists")
-        return paths
-
-    def shred_files(self):
-        paths = self._shred_paths()
-        if paths and self._confirm_shred("Shred files", ["%d file(s):" % len(paths)] + paths):
-            self._run_shred(paths, [])
-
-    def shred_text(self):
-        """Random letters over the contents and a random name; deleted unless unticked (then kept as .txt)."""
-        paths, delete = self._shred_paths(), tk.BooleanVar(value=True)
-        if paths and self._confirm_shred("Shred as text", ["%d file(s):" % len(paths)] + paths,
-                                         (delete, "Delete the files afterwards")):
-            self._run_shred(paths, [], text=True, delete=delete.get())
-
-    def shred_folders(self):
-        chosen = []
-        for p in sorted((os.path.normpath(e.path) for e in self.selected() if e.is_dir and os.path.isdir(e.path)),
-                        key=len):                      # a folder inside another chosen one is covered
-            if not any(os.path.normcase(p).startswith(os.path.normcase(c).rstrip(os.sep) + os.sep) for c in chosen):
-                chosen.append(p)
-        files, dirs, lines, refused = [], [], [], []
-        self.flash("Counting files\u2026")
-        self.root.update_idletasks()
-        for folder in chosen:
-            try:
-                why = "it is a link" if is_link(os.lstat(folder)) else shred_refusal(folder, True)
-                if not why:
-                    fs, ds, links, size = shred_scan(folder)
-            except OSError as ex:
-                why = str(ex)
-            if why:
-                refused.append("NOT SHREDDED: %s (%s)" % (folder, why))
-                continue
-            files += fs
-            dirs += ds
-            lines += [folder, "    %d files, %d subfolders, %s%s" % (
-                len(fs), len(ds) - 1, fmt_size(size),
-                ", %d linked items left alone" % links if links else "")]
-        if not dirs:
-            return messagebox.showwarning(APP, "\n".join(refused) or "Select a folder that exists",
-                                          parent=self.root)
-        if self._confirm_shred("Shred folders and subfolders", refused + lines):
-            self._run_shred(files, dirs)
-
     def _shred_window(self, title):
         win = tk.Toplevel(self.root)
         win.title(title)
@@ -5279,102 +5128,6 @@ class App:
         win.transient(self.root)
         win.geometry("+%d+%d" % (self.root.winfo_rootx() + self.S(30), self.root.winfo_rooty() + self.S(60)))
         return win
-
-    def _confirm_shred(self, title, lines, option=None):
-        """List what will be destroyed; True only after a is typed and Shred is clicked."""
-        if getattr(self, "_sq_job", None) and self._sq_job.is_alive():
-            self.flash("Another file job is still running")
-            return False
-        win, ok = self._shred_window(title), []
-        tk.Label(win, text="This cannot be undone.", bg=BG, fg="#ff6b6b", font=self.font).pack(anchor="w")
-        box = tk.Text(win, width=80, height=12, wrap="none", bg=FIELD, fg=FG, font=self.font, bd=0)
-        box.insert("1.0", "\n".join(lines))
-        box.configure(state="disabled")
-        box.pack(fill="both", expand=True)
-        if option:
-            self._tick(win, tk.Checkbutton, option[1], variable=option[0])
-        tk.Label(win, text="Type a to continue:", bg=BG, fg=FG, font=self.font).pack(anchor="w")
-        var = tk.StringVar()
-        entry = ttk.Entry(win, textvariable=var)
-        entry.pack(fill="x")
-        bar = tk.Frame(win, bg=BG)
-        bar.pack(fill="x", pady=(self.S(8), 0))
-        ttk.Button(bar, text="Cancel", default="active", command=win.destroy).pack(side="right")
-        go = ttk.Button(bar, text="Shred", state="disabled", command=lambda: (ok.append(1), win.destroy()))
-        go.pack(side="right", padx=self.S(6))
-        var.trace_add("write", lambda *_: go.state(["!disabled" if var.get() in ("a", "A") else "disabled"]))
-        for key in ("<Return>", "<Escape>"):          # Enter = Cancel
-            win.bind(key, lambda e: win.destroy())
-        entry.focus_set()
-        win.grab_set()
-        self.root.wait_window(win)
-        return bool(ok)
-
-    def _run_shred(self, files, dirs, text=False, delete=True):
-        stop, state, done, failed, renamed = threading.Event(), [0, ""], [], [], {}
-
-        def work():
-            for p in files:
-                if stop.is_set():
-                    return
-                state[:] = [state[0] + 1, os.path.basename(p)]
-                try:
-                    renamed[p] = shred_file(p, text, delete)
-                    done.append(p)
-                except OSError as ex:
-                    failed.append("%s: %s" % (p, ex.strerror or ex))
-            for d in dirs:                              # deepest first
-                if stop.is_set():
-                    return
-                try:
-                    if os.listdir(d):
-                        failed.append("%s: folder kept, it is not empty" % d)
-                        continue
-                    tmp = os.path.join(os.path.dirname(d), os.urandom(8).hex())
-                    os.rename(d, tmp)
-                    os.rmdir(tmp)
-                    done.append(d)
-                except OSError as ex:
-                    failed.append("%s: %s" % (d, ex.strerror or ex))
-
-        win = self._shred_window("Shredding")
-        lbl = tk.Label(win, width=60, anchor="w", bg=BG, fg=FG, font=self.font)
-        lbl.pack(fill="x")
-        ttk.Button(win, text="Stop", command=stop.set).pack(anchor="e")
-        win.protocol("WM_DELETE_WINDOW", stop.set)
-        win.bind("<Destroy>", lambda e: stop.set())     # closing the app stops after the current file
-        win.grab_set()
-        job = self._sq_job = threading.Thread(target=work)
-        job.start()
-
-        def finish():
-            if job.is_alive():
-                lbl.configure(text="%d of %d: %s" % (state[0], len(files), state[1][:45]))
-                return self.root.after(200, finish)
-            stopped = stop.is_set()
-            win.destroy()
-            if delete:
-                keys = {os.path.normcase(p) for p in done}
-                for doc in self.docs:
-                    uids = {e.uid for e in doc.entries if e.key in keys}
-                    if uids:
-                        self._drop_uids(doc, uids)
-                if done:
-                    self.log_action("Shred", done)
-            else:                                        # the files stay: the lists follow the new names
-                for p in done:
-                    self._apply_rename(p, renamed[p])
-                self._log_each("Shred as text", [(p, renamed[p], "") for p in done])
-            if failed:
-                self.log_action("Shred", [x.rsplit(": ", 1)[0] for x in failed], note="FAILED: not shredded")
-            self.rebuild()
-            self.refresh(quiet=True)
-            self.flash("%s: %d shredded, %d failed" % ("Stopped" if stopped else "Shred", len(done),
-                                                       len(failed)), 9000)
-            if failed:
-                messagebox.showwarning(APP, "Not shredded:\n\n" + "\n".join(failed[:10]), parent=self.root)
-
-        finish()
 
     def cover_pdfs(self, mode):
         """Insert / Replace the <name>_DESIGN_1.pdf cover of the selected PDFs (Cover.ps1 + Acrobat)."""
