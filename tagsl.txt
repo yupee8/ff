@@ -1,0 +1,201 @@
+"""tags_by_subject.py v1.0 - File List Editor add-in (PY Scripts). Needs PyMuPDF.
+Takes the reference annotation(s) with the subject(s) you type, turns the text under them into patterns
+(# = any digit, @ = any letter), highlights every match in the selected PDFs and writes the matched text
+into each highlight's Contents. Comments that already have text are never overwritten.
+FLE backs the PDFs up (fle_data/pdf_backups) before running. Keep tags_by_first_annot.py beside this file.
+"""
+import os
+import re
+import sys
+import tkinter as tk
+from tkinter import messagebox
+
+try:
+    import pymupdf as fitz
+except ImportError:
+    import fitz
+
+REMEMBER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "find_subjects.txt")
+BG, FIELD, FG = "#1e1f22", "#26282b", "#dfe1e5"
+
+
+def words(text):
+    return list(dict.fromkeys(w.strip() for w in text.splitlines() if w.strip()))
+
+
+def ask(title, prompt, text):
+    """A small dark text box. Returns its text, or None when cancelled."""
+    root, out = tk.Tk(), [None]
+    root.title(title)
+    root.configure(bg=BG)
+    root.attributes("-topmost", True)
+    tk.Label(root, text=prompt, bg=BG, fg=FG, anchor="w").pack(fill="x", padx=8, pady=6)
+    box = tk.Text(root, width=60, height=10, bg=FIELD, fg=FG, insertbackground=FG, undo=True)
+    box.insert("1.0", text)
+    box.pack(fill="both", expand=True, padx=8)
+
+    def ok(_=None):
+        out[0] = box.get("1.0", "end")
+        root.destroy()
+    bar = tk.Frame(root, bg=BG)
+    bar.pack(fill="x", padx=8, pady=8)
+    for label, command in (("Cancel", root.destroy), ("OK (Ctrl+Enter)", ok)):
+        tk.Button(bar, text=label, command=command, bg=FIELD, fg=FG).pack(side="right", padx=4)
+    root.bind("<Control-Return>", ok)
+    root.bind("<Escape>", lambda e: root.destroy())
+    box.focus_force()
+    root.mainloop()
+    return out[0]
+
+
+def tell(title, text):
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    messagebox.showinfo(title, text, parent=root)
+    root.destroy()
+
+
+def areas(annot):
+    """What an annotation covers: the slanted boxes of a highlight, else its rectangle."""
+    v = annot.vertices if annot.type[1] == "Highlight" else None
+    return [fitz.Quad(v[i:i + 4]) for i in range(0, len(v), 4)] if v else [annot.rect]
+
+
+def lines(page):
+    """(text, characters with their boxes, direction) of every text line, at any angle."""
+    out = []
+    for block in page.get_text("rawdict")["blocks"]:
+        for line in block.get("lines", ()):
+            chars = [dict(c, span=span) for span in line["spans"] for c in span["chars"]]
+            out.append(("".join(c["c"] for c in chars), chars, line["dir"]))
+    return out
+
+
+def under(content, covered):
+    """The text whose characters sit inside the covered areas."""
+    found = ("".join(c["c"] for c in chars if any(
+        fitz.Point((c["bbox"][0] + c["bbox"][2]) / 2, (c["bbox"][1] + c["bbox"][3]) / 2) in a for a in covered)).strip()
+        for _, chars, _ in content)
+    return " ".join(t for t in found if t)
+
+
+def regex(pattern):
+    body = "".join(r"\d" if c == "#" else r"[^\W\d_]" if c == "@" else re.escape(c) for c in pattern)
+    return re.compile(r"(?<!\w)%s(?!\w)" % body, re.I)
+
+
+def references(pdfs, want=None):
+    """Annotations with text under them: those with a subject in `want`, or (want None) only the first one."""
+    refs, seen = [], set()
+    for path in pdfs:
+        with fitz.open(path) as doc:
+            for page in doc:
+                content = None
+                for a in page.annots():
+                    who = a.info["subject"].strip()
+                    seen.add(who)
+                    made = who == "found" or who.endswith(" found")        # a mark from an earlier run
+                    if (made if want is None else who.casefold() not in want):
+                        continue
+                    content = content or lines(page)
+                    text = under(content, areas(a))
+                    if text:
+                        refs.append({"text": text, "who": who, "author": a.info["title"], "path": path, "xref": a.xref,
+                                     "colour": a.colors.get("stroke") or a.colors.get("fill") or [1, 1, 0]})
+                        if want is None:
+                            return refs, seen
+    return refs, seen
+
+
+def mark(path, patterns, is_ref):
+    """Highlight every match with the text as Contents; fill empty comments on references and old marks."""
+    added = filled = 0
+    with fitz.open(path) as doc:
+        for page in doc:
+            content, notes = lines(page), list(page.annots())
+            for a in notes:
+                if is_ref(path, a) and not a.info["content"] and under(content, areas(a)):
+                    a.set_info(content=under(content, areas(a)))          # no update(): keeps its look
+                    filled += 1
+            marked = [(o, a) for a in notes if a.type[1] == "Highlight" for o in areas(a)]
+            for line, chars, way in content:
+                for rx, ref in patterns:
+                    for hit in rx.finditer(line):
+                        first, last = (fitz.recover_char_quad(way, chars[n]["span"], chars[n])
+                                       for n in (hit.start(), hit.end() - 1))
+                        quad = fitz.Quad(first.ul, last.ur, first.ll, last.lr)
+                        r = quad.rect
+                        centre, limit = (r.tl + r.br) / 2, 2.5 * max(r.get_area(), 1)
+                        old = next((a for o, a in marked
+                                    if centre in o and getattr(o, "rect", o).get_area() <= limit), None)
+                        if old is None:
+                            a = page.add_highlight_annot(quad)
+                            a.set_colors(stroke=ref["colour"])
+                            a.set_info(content=hit.group(), title=ref["author"],
+                                       subject=(ref["who"] + " found").strip())
+                            a.update()
+                            marked.append((quad, a))
+                            added += 1
+                        elif not old.info["content"]:
+                            old.set_info(content=under(content, areas(old)) or hit.group())
+                            filled += 1
+        if added or filled:
+            doc.saveIncr()
+    return added, filled
+
+
+def run(first=False):
+    """first=False: references by subject. first=True: the first annotation in the selected PDFs."""
+    title = "Tags by First Annot" if first else "Tags by Subject"
+    pdfs = [p for p in sys.argv[1:] if p.lower().endswith(".pdf") and os.path.isfile(p)]
+    if not pdfs:
+        sys.exit("Select the PDF files in File List Editor first, then run this from PY Scripts.")
+    want = None
+    if not first:
+        try:
+            with open(REMEMBER, encoding="utf-8-sig") as f:
+                saved = f.read()
+        except (OSError, UnicodeDecodeError):
+            saved = ""
+        text = ask(title, "Subject of the reference annotation(s), one per line:", saved)
+        if text is None or not words(text):
+            return
+        try:
+            with open(REMEMBER, "w", encoding="utf-8-sig") as f:
+                f.write("".join(w + "\n" for w in words(text)))
+        except OSError:
+            pass                                             # only means it is not remembered
+        want = {w.casefold() for w in words(text)}
+    refs, seen = references(pdfs, want)
+    if not refs:
+        return tell(title, "No annotation with text under it." if first else
+                    "No matching annotation with text under it.\n\nSubjects found: %s"
+                    % (", ".join(sorted(s for s in seen if s)) or "none"))
+    looks = {}
+    for ref in refs:
+        looks.setdefault(re.sub(r"\d", "#", ref["text"]), ref)
+    shown = ask(title, "Patterns to search (# = any digit, @ = any letter). Edit if needed:", "\n".join(looks))
+    if shown is None or not words(shown):
+        return
+    styles = list(looks.values())
+    patterns = [(regex(p), styles[min(i, len(styles) - 1)]) for i, p in enumerate(words(shown))]
+    if first:
+        def is_ref(path, a):
+            return path == refs[0]["path"] and a.xref == refs[0]["xref"]
+    else:
+        def is_ref(_path, a):
+            who = a.info["subject"].strip().casefold()
+            return who in want or (who.endswith(" found") and who[:-6] in want)
+    report = []
+    for path in pdfs:
+        print("Working on", os.path.basename(path), flush=True)
+        try:
+            report.append("%s: %d highlights added, %d comments filled" % ((os.path.basename(path),) + mark(path, patterns, is_ref)))
+        except Exception as ex:
+            report.append("%s: FAILED - %s" % (os.path.basename(path), ex))
+    tell(title, "\n".join(report[:30]) + ("\n... and %d more" % (len(report) - 30) if len(report) > 30 else ""))
+
+
+if __name__ == "__main__":
+    run()
