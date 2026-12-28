@@ -1,0 +1,8 @@
+"""tags_by_first_annot.py v1.0 - File List Editor add-in (PY Scripts). Needs PyMuPDF.
+Like tags_by_subject.py, but asks for no subject: the reference is the first annotation with text under it
+in the selected PDFs (the first selected PDF that has one, earliest page, oldest mark).
+Keep tags_by_subject.py beside this file: the work is done there.
+"""
+from tags_by_subject import run
+
+run(first=True)
