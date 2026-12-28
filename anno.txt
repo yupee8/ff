@@ -1,0 +1,1306 @@
+"""annot_tools_v1.0.py - the PDF annotation and cover tools in one stand-alone file.
+
+Text to Contents, Words to Squares, Find Symbols / Find Tags (by subject or by first annotation), Insert /
+Replace Cover and Unlock PDF. Nothing else from File List Editor is needed.
+
+Run it and press Add Files, drag PDFs onto it, or put it in fle_data\\py (then it is in PY PDF Scripts and
+takes the selected PDFs). The selected rows are processed, or all rows when none is selected.
+Needs PyMuPDF (Unlock PDF: pikepdf; Insert / Replace Cover: Windows with Acrobat Pro).
+Its word list, subjects, history and backups are in the folder annot_data beside this file, or in fle_data
+when it is in fle_data\\py.
+"""
+import csv
+import collections
+import ctypes
+import hashlib
+import datetime
+import fnmatch
+import importlib
+import io
+import itertools
+import json
+import operator
+import os
+import queue
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import warnings
+import zlib
+import tkinter as tk
+import tkinter.font as tkfont
+import unicodedata
+from tkinter import filedialog, messagebox, ttk
+from types import SimpleNamespace
+
+APP = "Annot Tools"
+HERE = os.path.dirname(os.path.abspath(__file__))
+UP = os.path.dirname(HERE)
+IN_FLE = os.path.basename(HERE).lower() == "py" and os.path.basename(UP).lower() == "fle_data"
+DATA_DIR = UP if IN_FLE else os.path.join(HERE, "annot_data")
+
+IS_WIN = sys.platform.startswith("win")
+COVER_SCRIPT = os.path.join(DATA_DIR, "Cover.ps1")
+HISTORY_FILE = os.path.join(DATA_DIR, "history.csv")
+WORDS_FILE = os.path.join(DATA_DIR, "words_to_squares.txt")      # the saved list for Words to Squares
+SUBJECTS_FILE = os.path.join(DATA_DIR, "find_subjects.txt")       # reference subjects last typed
+WORDS_PREV_FILE = os.path.join(DATA_DIR, "words_to_squares_previous.txt")   # the list before "Use as Word List"
+TXT_TYPES = [("Text files", "*.txt"), ("All files", "*.*")]
+# look of the squares made by "Words to Squares" only (Acrobat's property names; width 0 = no border;
+# style S and border effect S / intensity 0 are the defaults, so there is nothing to write for them)
+SQUARE_LOOK = {"author": "magenta", "subject": "magenta", "opacity": 0.30499267578125, "width": 0,
+               "strokeColor": (1, 0, 1), "fillColor": (1, 0, 1)}
+SYMBOL_TOL = 0.5                    # "Find Symbols": how far (pt) a point may be off and still match
+SQUARE_PAD = 0.0                    # space (pt) added around the printed letters by "Words to Squares"; 0 = exactly the letters
+BG, PANEL, HOVER = "#1e1f22", "#2b2d30", "#3a3c41"
+FIELD, BORDER, FG, MUTED = "#26282b", "#43454a", "#dfe1e5", "#868a91"
+SEL, ACCENT, STRIPE = "#2b5797", "#4a88f0", "#222427"
+def enable_dpi():
+    if IS_WIN:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+
+def dark_titlebar(win):
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        val = ctypes.c_int(1)
+        for attr in (20, 19):
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, attr, ctypes.byref(val), ctypes.sizeof(val)) == 0:
+                break
+    except Exception:
+        pass
+
+
+COVER_PS1 = r'''# Insert or replace cover pages with Acrobat's native commands (no JavaScript,
+# no installer, no administrator rights). Cover file: <name>_DESIGN_1.pdf
+[CmdletBinding(PositionalBinding = $false)]
+param(
+    [Parameter(Mandatory = $true)]
+    [ValidateSet('Insert', 'Replace')]
+    [string]$Mode,
+
+    [Parameter(Mandatory = $true, ValueFromRemainingArguments = $true)]
+    [string[]]$PdfPath
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+function Clear-ComObject {
+    param($Object)
+    if ($null -ne $Object -and [System.Runtime.InteropServices.Marshal]::IsComObject($Object)) {
+        [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($Object)
+    }
+}
+
+function Set-Cover {
+    param([string]$Path)
+
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Extension -ne '.pdf') { throw "Not a .pdf file." }
+    $coverPath = Join-Path $item.DirectoryName ($item.BaseName + '_DESIGN_1.pdf')
+    if (-not (Test-Path -LiteralPath $coverPath -PathType Leaf)) { throw "Cover not found: $coverPath" }
+    try { [System.IO.File]::Open($item.FullName, 'Open', 'ReadWrite', 'None').Dispose() }
+    catch { throw "The PDF is open in another program or is read-only." }
+
+    $doc = $null; $cover = $null; $docOpen = $false; $coverOpen = $false
+    try {
+        $doc = New-Object -ComObject AcroExch.PDDoc
+        if (-not $doc.Open($item.FullName)) { throw "Acrobat could not open the PDF." }
+        $docOpen = $true
+        $cover = New-Object -ComObject AcroExch.PDDoc
+        if (-not $cover.Open($coverPath)) { throw "Acrobat could not open the cover file." }
+        $coverOpen = $true
+        $n = $cover.GetNumPages()
+
+        if ($Mode -eq 'Insert') {
+            # ===== insCover: add all cover pages before page 1 =====
+            $ok = $doc.InsertPages(-1, $cover, 0, $n, 0)
+        }
+        else {
+            # ===== repCover: replace the first pages with the cover =====
+            if ($n -gt $doc.GetNumPages()) { throw "The cover has more pages than the PDF." }
+            $ok = $doc.ReplacePages(0, $cover, 0, $n, 0)
+        }
+        if (-not $ok) { throw "Acrobat refused the change. Check PDF security and Protected View." }
+
+        # 1 = full save, 32 = discard unused objects
+        if (-not $doc.Save(33, $item.FullName)) { throw "Acrobat could not save the PDF." }
+    }
+    finally {
+        if ($docOpen) { [void]$doc.Close() }
+        if ($coverOpen) { [void]$cover.Close() }
+        Clear-ComObject $doc
+        Clear-ComObject $cover
+    }
+}
+
+$app = $null
+$wasRunning = [bool](Get-Process -Name 'Acrobat' -ErrorAction SilentlyContinue)
+try { $app = New-Object -ComObject AcroExch.App }
+catch {
+    Write-Host "ERROR: Acrobat Pro could not start. $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+}
+
+$done = 0; $failed = 0; $number = 0
+try {
+    foreach ($path in $PdfPath) {
+        $number++
+        Write-Host "[$number/$($PdfPath.Count)] $path"
+        if ([System.IO.Path]::GetFileNameWithoutExtension($path) -match '_DESIGN_1$') {
+            Write-Host "  Skipped: cover file." -ForegroundColor Yellow
+            continue
+        }
+        try {
+            Set-Cover -Path $path
+            Write-Host "  $Mode done and saved." -ForegroundColor Green
+            $done++
+        }
+        catch {
+            Write-Host "  FAILED (not saved): $($_.Exception.Message)" -ForegroundColor Red
+            $failed++
+        }
+    }
+}
+finally {
+    try {
+        if (-not $wasRunning -and $app.GetNumAVDocs() -eq 0) { [void]$app.Exit() }
+    }
+    catch { Write-Warning "Could not exit Acrobat: $($_.Exception.Message)" }
+    Clear-ComObject $app
+}
+
+Write-Host ""
+Write-Host "Succeeded: $done   Failed: $failed"
+if ($failed -gt 0) { exit 1 }
+exit 0
+'''
+def ensure_cover_script():
+    """Cover.ps1 sits next to settings.json. Written once, so your own edits are kept."""
+    if not os.path.exists(COVER_SCRIPT):
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(COVER_SCRIPT, "w", encoding="utf-8-sig", newline="\r\n") as f:
+            f.write(COVER_PS1)
+
+
+def load_fitz():
+    """PyMuPDF, or None. "import fitz" is the old name (deprecated in newer versions)."""
+    for name in ("pymupdf", "fitz"):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                return importlib.import_module(name)
+        except ImportError:
+            pass
+
+
+def get_fitz(parent=None):
+    """PyMuPDF; offers to pip-install it when missing (None if it is still missing)."""
+    mod = load_fitz()
+    if mod or not messagebox.askyesno(APP, "This needs the 'pymupdf' package.\n\nInstall it now with pip?", parent=parent):
+        return mod
+    try:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "pymupdf"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        importlib.invalidate_caches()
+    except Exception as ex:
+        messagebox.showwarning(APP, "Could not install pymupdf:\n%s" % ex, parent=parent)
+    return load_fitz()
+
+
+def get_pikepdf(parent=None):
+    """pikepdf; offers to pip-install it when missing (None if it is still missing)."""
+    for first in (True, False):
+        try:
+            return importlib.import_module("pikepdf")
+        except ImportError:
+            if not first or not messagebox.askyesno(
+                    APP, "This needs the 'pikepdf' package.\n\nInstall it now with pip?", parent=parent):
+                return None
+        try:
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "pikepdf"],
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            importlib.invalidate_caches()
+        except Exception as ex:
+            messagebox.showwarning(APP, "Could not install pikepdf:\n%s" % ex, parent=parent)
+            return None
+
+
+def unlock_pdf(path, folder):
+    """Remove a PDF's restrictions in place, after copying the original to folder as <name>_b.pdf.
+    Returns the backup path, or "" (nothing touched) when the PDF has no restrictions."""
+    import pikepdf
+    tmp = path + ".unlock.tmp"
+    with pikepdf.open(path) as pdf:             # PasswordError = it needs a password to open
+        if not pdf.is_encrypted:
+            return ""
+        os.makedirs(folder, exist_ok=True)
+        stem, ext = os.path.splitext(os.path.basename(path))
+        backup, n = os.path.join(folder, stem + "_b" + ext), 2
+        while os.path.exists(backup):           # never overwrite an earlier original
+            backup, n = os.path.join(folder, "%s_b%d%s" % (stem, n, ext)), n + 1
+        shutil.copy2(path, backup)
+        try:
+            pdf.save(tmp)                       # saved without encryption
+        except Exception:
+            for p in (tmp, backup):
+                if os.path.exists(p):
+                    os.remove(p)
+            raise
+    try:
+        os.replace(tmp, path)
+    except OSError:                             # open in a viewer, read-only ...
+        os.remove(tmp)
+        os.remove(backup)
+        raise
+    return backup
+
+
+def square_text_to_contents(path, backup=None, only_empty=False, line_sep=" "):
+    """Put the text under each Square annotation into its Contents. Returns (filled, empty, kept):
+    empty = squares with no text under them, kept = squares skipped because they already have a comment
+    (only_empty). Words of a line are joined with a space, the lines with `line_sep`. The PDF is saved
+    incrementally in place; `backup` (if given) is copied first, only when something changes."""
+    fitz = load_fitz()
+    doc = fitz.open(path)
+    try:
+        done = empty = kept = 0
+        for page in doc:
+            squares = [a for a in page.annots() if a.type[1] == "Square"]
+            if only_empty:                                           # squares that already have a comment stay as they are
+                n = len(squares)
+                squares = [a for a in squares if not a.info["content"].strip()]
+                kept += n - len(squares)
+            words = page.get_text("words") if squares else []        # x0, y0, x1, y1, word, block, line, n
+            for a in squares:
+                r = a.rect                                           # a word belongs to the box holding its centre
+                hit = sorted((w for w in words if r.contains(fitz.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2))),
+                             key=lambda w: w[5:8])                   # reading order: block, line, word
+                text = line_sep.join(" ".join(w[4] for w in g) for _, g in itertools.groupby(hit, key=lambda w: w[5:7]))
+                if text:
+                    a.set_info(content=text)                         # no update(): keeps the box's own look
+                    done += 1
+                else:
+                    empty += 1
+        if done:
+            if backup:
+                os.makedirs(os.path.dirname(backup), exist_ok=True)
+                shutil.copy2(path, backup)
+            doc.saveIncr()
+        return done, empty, kept
+    finally:
+        doc.close()
+
+
+def page_glyphs(page):
+    """(centre x, centre y, box) of every printed character of the page. With a recent PyMuPDF the box follows the
+    real height of the letter (TEXT_ACCURATE_BBOXES), else it is the height of the text line."""
+    fitz = load_fitz()
+    flags = (fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES) | getattr(fitz, "TEXT_ACCURATE_BBOXES", 0)
+    out = []
+    for blk in page.get_text("rawdict", flags=flags)["blocks"]:
+        for ln in blk.get("lines", ()):
+            for sp in ln["spans"]:
+                out += [((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, b) for b in (c["bbox"] for c in sp["chars"] if c["c"].strip())]
+    return out
+
+
+def printed_rect(page, hit, glyphs, dl, dpi=600, margin=0.3):
+    """The rectangle of what is really printed inside the text rectangle `hit` (from search_for): the glyph boxes of
+    its letters mark the area, then the ink on a high-resolution render of the page decides the edges. `dl` = the
+    page's display list (annots=False). Keeps the glyph boxes where no ink is found; a side where the ink runs on
+    past the area (an underline, a table line) also keeps the glyph box. Rotated pages work (rotated-page space)."""
+    fitz = load_fitz()
+    x0, y0, x1, y1 = hit
+    boxes = [b for cx, cy, b in glyphs if x0 <= cx < x1 and y0 <= cy < y1]
+    if not boxes:
+        return hit
+    box = fitz.Rect(min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes))
+    m, z = page.rotation_matrix, dpi / 72
+    win, step = box * m + (-margin, -margin, margin, margin), max(0.3, 0.03 * min(box.width, box.height))
+    for rnd in range(3):                                             # the window grows where a letter reaches past it (j, f ...)
+        pix = dl.get_pixmap(matrix=fitz.Matrix(z, z), clip=win, colorspace=fitz.csGRAY, alpha=False)
+        w, h, s = pix.width, pix.height, pix.samples
+        bg = collections.Counter(s[:w] + s[-w:] + s[::w] + s[w - 1::w]).most_common(1)[0][0]   # colour of the window's border
+        lo, hi = bg - 64, bg + 64
+        rows, cols = (lambda i: s[i * w:(i + 1) * w]), (lambda i: s[i::w])
+
+        def first(n, line):                                          # first row/column from an edge with ink in it
+            for i in range(n):
+                v = line(i)
+                if min(v) < lo or max(v) > hi:
+                    return i
+
+        top, left = first(h, rows), first(w, cols)
+        if top is None:                                              # nothing dark: keep the glyph boxes
+            return box
+        bottom, right = h - 1 - first(h, lambda i: rows(h - 1 - i)), w - 1 - first(w, lambda i: cols(w - 1 - i))
+        edge = (left == 0, top == 0, right == w - 1, bottom == h - 1)
+        if not any(edge) or rnd == 2:
+            break
+        win = win + (-step * edge[0], -step * edge[1], step * edge[2], step * edge[3])
+    ink, b = fitz.Rect((pix.x + left) / z, (pix.y + top) / z, (pix.x + right + 1) / z, (pix.y + bottom + 1) / z), box * m
+    return fitz.Rect(b.x0 if edge[0] else ink.x0, b.y0 if edge[1] else ink.y0,
+                     b.x1 if edge[2] else ink.x1, b.y1 if edge[3] else ink.y1) * ~m
+
+
+def squares_for_words(path, words, backup=None):
+    """Put a Square (Contents = the word) on every occurrence of each word/phrase. Returns (added, already,
+    missing): already = hits that had a square with that Contents, missing = the words found nowhere.
+    Not case sensitive; part of a longer word counts. Saved incrementally in place; `backup` is copied
+    first, only when a square is added."""
+    fitz, L, P = load_fitz(), SQUARE_LOOK, SQUARE_PAD
+    doc = fitz.open(path)
+    try:
+        found, added, already = set(), 0, 0
+        for page in doc:
+            marked = [(a.rect, a.info["content"].strip().casefold()) for a in page.annots() if a.type[1] == "Square"]
+            tp = page.get_textpage()                                 # one text extraction per page, not per word
+            glyphs = dl = None                                       # read when the page gets its first square
+            for word in words:
+                for r in page.search_for(word, textpage=tp):
+                    found.add(word)
+                    if glyphs is None:
+                        glyphs, dl = page_glyphs(page), page.get_displaylist(annots=False)
+                    try:
+                        r = printed_rect(page, r, glyphs, dl)        # exactly the printed letters, not the text line's box
+                    except Exception:                                # an odd page or font: keep the text rectangle
+                        pass
+                    c = fitz.Point((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
+                    if any(box.contains(c) and text == word.casefold() for box, text in marked):
+                        already += 1
+                        continue
+                    a = page.add_rect_annot(r + (-P, -P, P, P))
+                    a.set_colors(stroke=L["strokeColor"], fill=L["fillColor"])
+                    a.set_border(width=L["width"], style="S")
+                    a.set_opacity(L["opacity"])
+                    a.set_info(content=word, title=L["author"], subject=L["subject"])
+                    a.update()
+                    if not L["width"]:                               # width 0 = no border: PyMuPDF still strokes a hairline
+                        ap = int(doc.xref_get_key(a.xref, "AP/N")[1].split()[0])
+                        doc.update_stream(ap, doc.xref_stream(ap).replace(b"\nb\n", b"\nf\n"))   # b = fill+stroke -> f = fill only
+                    marked.append((a.rect, word.casefold()))
+                    added += 1
+        if added:
+            if backup:
+                os.makedirs(os.path.dirname(backup), exist_ok=True)
+                shutil.copy2(path, backup)
+            doc.saveIncr()
+        return added, already, [w for w in words if w not in found]
+    finally:
+        doc.close()
+
+
+def page_segments(page):
+    """Every line and curve of the page's vector graphics as (kind, points as complex numbers). Text is not included."""
+    out = []
+    for d in page.get_drawings():
+        colours = tuple(tuple(round(v, 2) for v in d[k]) if d.get(k) else None for k in ("color", "fill"))
+        for it in d["items"]:
+            if it[0] in ("l", "c"):
+                shapes = [it[1:]]
+            else:                                                    # rectangle or quad: its four sides
+                if it[0] == "re":
+                    x0, y0, x1, y1 = it[1]
+                    q = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                else:
+                    ul, ur, ll, lr = it[1]
+                    q = [ul, ur, lr, ll]
+                shapes = [(q[i], q[(i + 1) % 4]) for i in range(4)]
+            for shape in shapes:
+                pts = tuple(complex(*p) for p in shape)
+                if max(abs(p - pts[0]) for p in pts) > 0.05:         # skip dots
+                    out.append(((len(pts),) + colours, pts))
+    return out
+
+
+def find_symbol(segs, template, turned=False, tol=SYMBOL_TOL):
+    """Every place where all the template segments are drawn again, as functions mapping a template point to
+    that place. turned: rotated (any angle) and mirrored copies count too. Same size only."""
+    cell, grid, kinds = 4 * tol, {}, {}
+    for kind, pts in segs:
+        m = (pts[0] + pts[-1]) / 2
+        grid.setdefault((kind, int(m.real // cell), int(m.imag // cell)), []).append(pts)
+        kinds.setdefault(kind, []).append(pts)
+
+    def drawn(kind, q):
+        m = (q[0] + q[-1]) / 2
+        i, j = int(m.real // cell), int(m.imag // cell)
+        return any(max(map(abs, map(operator.sub, p, o))) <= tol for x in (i - 1, i, i + 1) for y in (j - 1, j, j + 1)
+                   for p in grid.get((kind, x, y), ()) for o in (q, q[::-1]))
+
+    def chord(pts):
+        return abs(pts[-1] - pts[0])
+
+    longest = sorted((t for t in template if chord(t[1]) > 0.1), key=lambda t: -chord(t[1]))[:12]
+    if not longest:
+        return []
+    # start from the template segment that has the fewest look-alikes on this page
+    anchor, cands = min(((t, [p for p in kinds.get(t[0], ()) if chord(p) > 0.05 and abs(chord(p) - chord(t[1])) <= 2 * tol])
+                         for t in longest), key=lambda x: len(x[1]))
+    pts = [p for _, t in template for p in t]
+    lo = complex(min(p.real for p in pts), min(p.imag for p in pts))
+    hi = complex(max(p.real for p in pts), max(p.imag for p in pts))
+    mid, near = (lo + hi) / 2, max(2 * tol, 0.25 * min((hi - lo).real, (hi - lo).imag))
+    a0, a1 = anchor[1][0], anchor[1][-1]
+    centres, found = [], []
+    for spin in ((False, True) if turned else (False,)):
+        for c in cands:
+            for b0, b1 in ((c[0], c[-1]), (c[-1], c[0])):
+                for mirror in ((False, True) if spin else (False,)):
+                    flip = complex.conjugate if mirror else complex
+                    rot = 1
+                    if spin:
+                        rot = (b1 - b0) / flip(a1 - a0)
+                        rot /= abs(rot)
+    
+                    def move(p, rot=rot, flip=flip, b0=b0):
+                        return b0 + rot * flip(p - a0)
+                    centre = move(mid)
+                    if any(abs(centre - o) <= near for o in centres):    # this place is already found
+                        continue
+                    if all(drawn(kind, tuple(map(move, t))) for kind, t in template):
+                        centres.append(centre)
+                        found.append(move)
+    return found
+
+
+def page_vectors(page):
+    """page_segments without the annotations. Deletes them, so only for a copy that is never saved."""
+    a = page.first_annot
+    while a:
+        a = page.delete_annot(a)
+    return page_segments(page)
+
+
+def annot_areas(annot):
+    """What an annotation covers: the slanted boxes of a highlight (angled text fits them), else its rectangle."""
+    v = annot.vertices if annot.type[1] == "Highlight" else None
+    return [load_fitz().Quad(v[i:i + 4]) for i in range(0, len(v), 4)] if v else [annot.rect]
+
+
+def text_lines(page):
+    """(text, characters with their boxes, direction) of every text line of the page, at any angle."""
+    for blk in page.get_text("rawdict")["blocks"]:
+        for ln in blk.get("lines", ()):
+            chars = [c for sp in ln["spans"] for c in sp["chars"]]
+            for sp in ln["spans"]:
+                for c in sp["chars"]:
+                    c["span"] = sp
+            yield "".join(c["c"] for c in chars), chars, ln["dir"]
+
+
+def tag_regex(pattern):
+    """# = any digit, @ = any letter, everything else as typed. A whole tag only, not case sensitive."""
+    body = "".join(r"\d" if c == "#" else r"[^\W\d_]" if c == "@" else re.escape(c) for c in pattern)
+    return re.compile(r"(?<!\w)%s(?!\w)" % body, re.I)
+
+
+def point_inside(rect, p):
+    return rect.x0 <= p.real <= rect.x1 and rect.y0 <= p.imag <= rect.y1
+
+
+def describe_error(ex):
+    """The error with the place it came from."""
+    import traceback
+    at = traceback.extract_tb(ex.__traceback__)[-1]
+    return "%s: %s (in %s, line %d)" % (type(ex).__name__, ex, at.name, at.lineno)
+
+
+def reference_annots(pdfs, subjects, tags=False):
+    """The annotations (any type) by one of `subjects` in the PDFs, each with what is under it: its text (tags)
+    or its vector graphics. Returns (references, subjects seen, files that could not be read)."""
+    fitz = load_fitz()
+    want = {a.casefold() for a in subjects}
+    refs, seen, bad = [], set(), []
+    for path in pdfs:
+        try:
+            doc = fitz.open(path)
+            try:
+                for page in doc:
+                    notes = []
+                    for a in page.annots():
+                        who = a.info["subject"].strip()
+                        seen.add(who)
+                        if who.casefold() in want:
+                            notes.append({"areas": annot_areas(a), "who": who, "box": fitz.Rect(a.rect), "colours": a.colors,
+                                          "border": a.border, "opacity": a.opacity, "info": dict(a.info), "path": path})
+                    if not notes:
+                        continue
+                    content = list(text_lines(page)) if tags else page_vectors(page)
+                    for ref in notes:
+                        box = ref["box"]
+                        if tags:
+                            found = ("".join(c["c"] for c in chars if any(
+                                fitz.Point((c["bbox"][0] + c["bbox"][2]) / 2, (c["bbox"][1] + c["bbox"][3]) / 2) in area
+                                for area in ref["areas"])).strip() for _, chars, _ in content)
+                            ref["text"] = " ".join(t for t in found if t)
+                            if ref["text"]:
+                                refs.append(ref)
+                            continue
+                        side = min(box.width, box.height)
+                        near, far = (box + (-m, -m, m, m) for m in (max(1.5, 0.12 * side), max(3, 0.35 * side)))
+                        template = [t for t in content       # its middle in the square, its ends not far outside
+                                    if point_inside(near, (t[1][0] + t[1][-1]) / 2)
+                                    and all(point_inside(far, p) for p in t[1])]
+                        if template:
+                            ref["template"] = template
+                            refs.append(ref)
+            finally:
+                doc.close()
+        except Exception as ex:
+            bad.append("%s: %s" % (os.path.basename(path), describe_error(ex)))
+    return refs, seen, bad
+
+
+def add_mark(doc, page, rect, ref, text=None):
+    """A Highlight (text given) or a Square that looks like the reference; its subject is "<subject> found"."""
+    stroke = list(ref["colours"].get("stroke") or [])
+    fill = list(ref["colours"].get("fill") or [])
+    info = ref["info"]
+    if text is None:
+        if not stroke and not fill:
+            stroke = [1, 0, 0]
+        border = ref["border"]
+        width = border.get("width", -1)
+        width = 1 if width is None or width < 0 else width
+        a = page.add_rect_annot(rect)
+        a.set_colors(stroke=stroke, fill=fill)
+        a.set_border(width=width, style=border.get("style") or "S",
+                     **({"dashes": list(border["dashes"])} if border.get("dashes") else {}))
+        if 0 <= ref["opacity"] < 1:
+            a.set_opacity(ref["opacity"])
+    else:
+        a = page.add_highlight_annot(rect)
+        a.set_colors(stroke=stroke or fill or [1, 1, 0])
+    a.set_info(content=info.get("content", "") if text is None else text, title=info.get("title", ""),
+               subject=ref["who"] + " found")
+    a.update()
+    if text is None and not width and fill:                          # no border: remove PyMuPDF's hairline
+        ap = int(doc.xref_get_key(a.xref, "AP/N")[1].split()[0])
+        doc.update_stream(ap, doc.xref_stream(ap).replace(b"\nb\n", b"\nf\n"))
+
+
+def mark_matches(path, refs, backup=None, turned=False):
+    """Mark every match of the references on all pages: highlights for tag patterns (refs with "rx"), squares for
+    symbols. Returns (added, already marked). Saved incrementally; `backup` is copied first, only when changed."""
+    fitz = load_fitz()
+    tags = "rx" in refs[0]
+    doc = fitz.open(path)
+    clean = None if tags else fitz.open(path)        # scratch copy, never saved
+    try:
+        added = already = 0
+        for page in doc:
+            marked = [(o, fitz.Rect(o.rect if tags else o).get_area()) for a in page.annots()
+                      if a.type[1] == ("Highlight" if tags else "Square") for o in annot_areas(a)]
+            hits = []
+            if tags:
+                for line, chars, way in text_lines(page):
+                    for ref in refs:
+                        for hit in ref["rx"].finditer(line):
+                            first, last = (fitz.recover_char_quad(way, chars[n]["span"], chars[n])
+                                           for n in (hit.start(), hit.end() - 1))
+                            quad = fitz.Quad(first.ul, last.ur, first.ll, last.lr)
+                            hits.append((quad.rect, ref, hit.group(), quad))
+            else:
+                segs = page_vectors(clean[page.number])
+                for ref in refs:
+                    for move in find_symbol(segs, ref["template"], turned):
+                        b = ref["box"]
+                        q = [move(complex(x, y)) for x in (b.x0, b.x1) for y in (b.y0, b.y1)]
+                        hits.append((fitz.Rect(min(p.real for p in q), min(p.imag for p in q),
+                                               max(p.real for p in q), max(p.imag for p in q)), ref, None, None))
+            for r, ref, text, quad in hits:
+                c = fitz.Point((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
+                limit = 2.5 * max(r.get_area(), ref["box"].get_area())
+                if any(c in o and area <= limit for o, area in marked):
+                    already += 1
+                    continue
+                add_mark(doc, page, quad or r, ref, text)
+                marked.append((quad or r, r.get_area()))
+                added += 1
+        if clean is not None:
+            clean.close()
+        if added:
+            if backup:
+                os.makedirs(os.path.dirname(backup), exist_ok=True)
+                shutil.copy2(path, backup)
+            doc.saveIncr()
+        return added, already
+    finally:
+        if clean is not None and not clean.is_closed:
+            clean.close()
+        doc.close()
+
+
+def subject_text_to_contents(path, subjects, backup=None, keep=None):
+    """Put the text under every reference annotation (by `subjects`) and every "<subject> found" mark into its
+    Contents; a mark with no text under it is left alone. Returns how many were changed."""
+    fitz = load_fitz()
+    want = {w.casefold() for a in subjects for w in (a, a + " found")}
+    doc = fitz.open(path)
+    try:
+        done = 0
+        for page in doc:
+            notes = [a for a in page.annots()
+                     if (keep(path, a) if keep else a.info["subject"].strip().casefold() in want)]
+            words = page.get_text("words") if notes else []
+            for a in notes:
+                areas = annot_areas(a)
+                hit = sorted((w for w in words
+                              if any(fitz.Point((w[0] + w[2]) / 2, (w[1] + w[3]) / 2) in o for o in areas)),
+                             key=lambda w: w[5:8])
+                text = " ".join(w[4] for w in hit)
+                if text and text != a.info["content"]:
+                    a.set_info(content=text)                         # no update(): keeps its own look
+                    done += 1
+        if done:
+            if backup and not os.path.exists(backup):                # keep the original made before marking
+                os.makedirs(os.path.dirname(backup), exist_ok=True)
+                shutil.copy2(path, backup)
+            doc.saveIncr()
+        return done
+    finally:
+        doc.close()
+
+
+def clean_words(text):
+    """One word/phrase per line: trimmed, no blank lines, no duplicates (not case sensitive), order kept."""
+    seen, out = set(), []
+    for w in (x.strip() for x in text.splitlines()):
+        if w and w.casefold() not in seen:
+            seen.add(w.casefold())
+            out.append(w)
+    return out
+
+
+def load_words(path=None):
+    """The words in a txt file ([] if there are none): the saved list by default. UTF-8 with or without BOM,
+    else the Windows code page."""
+    try:
+        with open(path or WORDS_FILE, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return []
+    for enc in (("utf-8-sig", "mbcs") if IS_WIN else ("utf-8-sig",)):
+        try:
+            return clean_words(raw.decode(enc))
+        except UnicodeDecodeError:
+            pass
+    return clean_words(raw.decode("utf-8", "replace"))
+
+
+def save_words(words, path=None):
+    """Write the words (one per line) to a txt file: the saved list in the data folder by default. Returns how many."""
+    path = path or WORDS_FILE
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8-sig") as f:                  # BOM: every Notepad reads it as UTF-8
+        f.write("".join(w + "\n" for w in words))
+    os.replace(tmp, path)
+    return len(words)
+
+
+HISTORY_COLUMNS = ("Time", "Action", "File", "Destination", "Tab", "Note")
+_LOG_ROWS, _LOG_LOCK = [], threading.Lock()
+def log_rows(rows):
+    """Append rows to history.csv (opens in Excel). A locked file keeps the rows for next time."""
+    with _LOG_LOCK:
+        _LOG_ROWS.extend(rows)
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            new = not os.path.exists(HISTORY_FILE)
+            if not new and os.path.getsize(HISTORY_FILE) > 5 << 20:       # start a new file at 5 MB
+                os.replace(HISTORY_FILE, HISTORY_FILE[:-4] + time.strftime("_%Y%m%d_%H%M%S.csv"))
+                new = True
+            with open(HISTORY_FILE, "a", newline="", encoding="utf-8-sig" if new else "utf-8") as f:
+                w = csv.writer(f)
+                if new:
+                    w.writerow(HISTORY_COLUMNS)
+                w.writerows(_LOG_ROWS)
+            del _LOG_ROWS[:]
+        except OSError:
+            pass
+
+
+class TextBoxDialog(tk.Toplevel):
+    """Dark multi-line box: asks for text (OK = Ctrl+Enter) or, with readonly, shows a report you can copy.
+    extra = ((label, fn), ...) adds buttons, left of OK/Copy in that order; fn(dialog) may return a short message
+    for the title and the box stays open."""
+
+    def __init__(self, parent, title, label, text="", readonly=False, ok="OK", extra=()):
+        super().__init__(parent)
+        self.result, self.base_title = None, title
+        self.withdraw()
+        self.title(title)
+        self.configure(bg=BG)
+        self.transient(parent)
+        ttk.Label(self, text=label, padding=(12, 10, 12, 4)).pack(anchor="w")
+        body = ttk.Frame(self, padding=(12, 0))
+        body.pack(fill="both", expand=True)
+        self.box = tk.Text(body, width=56, height=16, wrap="none", bg=FIELD, fg=FG, insertbackground=FG,
+                           selectbackground=SEL, selectforeground="#ffffff", relief="flat", bd=0, padx=6, pady=4,
+                           highlightthickness=1, highlightbackground=BORDER, highlightcolor=ACCENT)
+        vsb = ttk.Scrollbar(body, orient="vertical", command=self.box.yview)
+        self.box.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        self.box.pack(side="left", fill="both", expand=True)
+        self.box.insert("1.0", text)
+        self.box.mark_set("insert", "end")                           # new lines go below the existing ones
+        if readonly:
+            self.box.configure(state="disabled")
+        bar = ttk.Frame(self, padding=(12, 10, 12, 12))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Close" if readonly else "Cancel", command=self.destroy).pack(side="right")
+        ttk.Button(bar, text="Copy" if readonly else ok, command=self._copy if readonly else self._ok).pack(side="right", padx=(0, 6))
+        for name, fn in reversed(extra):
+            ttk.Button(bar, text=name, command=lambda f=fn: self._extra(f)).pack(side="right", padx=(0, 6))
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Control-Return>", lambda e: self._ok())
+        self.update_idletasks()
+        x = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_reqwidth()) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_reqheight()) // 3
+        self.geometry("+%d+%d" % (max(0, x), max(0, y)))
+        dark_titlebar(self)
+        self.deiconify()
+        try:
+            self.wait_visibility()
+            self.grab_set()
+        except tk.TclError:
+            pass
+        self.box.focus_set()
+
+    def _ok(self):
+        self.result = self.box.get("1.0", "end")
+        self.destroy()
+
+    def get_text(self):
+        return self.box.get("1.0", "end")
+
+    def set_text(self, text):
+        self.box.delete("1.0", "end")
+        self.box.insert("1.0", text)
+        self.box.mark_set("insert", "end")
+
+    def _extra(self, fn):
+        try:
+            msg = fn(self)
+        except Exception as ex:
+            return messagebox.showwarning(APP, "That did not work:\n%s" % ex, parent=self)
+        if msg:
+            self.title("%s - %s" % (self.base_title, msg))
+
+    def _copy(self):
+        self.clipboard_clear()
+        self.clipboard_append(self.box.get("1.0", "end").strip())
+
+    def show(self):
+        self.wait_window(self)
+        return self.result
+
+
+# ------------------------------------------------------------------ the window
+class App:
+    def __init__(self, root, paths):
+        self.root = root
+        self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        self.font = tkfont.nametofont("TkDefaultFont")
+        self.font.configure(size=9)
+        self.doc = SimpleNamespace(title="annot tools")      # tab name written to history.csv
+        self.files = []
+        self._build()
+        self.add(paths)
+
+    def S(self, n):
+        return int(round(n * self.scale))
+
+    def _build(self):
+        r, S = self.root, self.S
+        r.title("%s v1.0" % APP)
+        r.configure(bg=BG)
+        r.minsize(S(520), S(430))
+        st = ttk.Style(r)
+        st.theme_use("clam")
+        st.configure(".", background=BG, foreground=FG, fieldbackground=FIELD, bordercolor=BORDER, font=self.font)
+        st.configure("TButton", background=PANEL, lightcolor=PANEL, darkcolor=PANEL, padding=(S(8), S(2)))
+        st.map("TButton", background=[("active", HOVER)])
+        st.configure("Vertical.TScrollbar", background=PANEL, troughcolor=BG, arrowcolor=MUTED)
+        look = dict(bg=BG, fg=FG, selectcolor=FIELD, activebackground=BG, activeforeground=FG, bd=0,
+                    highlightthickness=0, font=self.font)
+
+        def row():
+            f = tk.Frame(r, bg=BG)
+            f.pack(fill="x", padx=S(8), pady=(0, S(6)))
+            return f
+
+        def button(f, text, command):
+            ttk.Button(f, text=text, command=command).pack(side="left", padx=(0, S(6)))
+
+        def check(f, text, value=None):
+            var = tk.BooleanVar()
+            if value is None:
+                tk.Checkbutton(f, text=text, variable=var, **look).pack(side="left", padx=(0, S(8)))
+            return var
+
+        top = row()
+        top.pack_configure(pady=S(8))
+        button(top, "Add Files\u2026", self.add_dialog)
+        button(top, "Remove", self.remove)
+        button(top, "Clear", lambda: self.remove(everything=True))
+        holder = tk.Frame(r, bg=BG)
+        holder.pack(fill="both", expand=True, padx=S(8), pady=(0, S(8)))
+        self.list = tk.Listbox(holder, height=8, selectmode="extended", bg=FIELD, fg=FG, selectbackground=SEL,
+                               bd=0, highlightthickness=0, activestyle="none", font=self.font)
+        bar = ttk.Scrollbar(holder, command=self.list.yview)
+        self.list.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        self.list.pack(side="left", fill="both", expand=True)
+
+        f = row()
+        button(f, "Text to Contents", lambda: self.squares_to_contents(only_empty=empty.get(),
+                                                                       line_sep="-" if dash.get() else " "))
+        empty, dash = check(f, "Empty only"), check(f, "Lines with -")
+        button(row(), "Words to Squares\u2026", self.words_to_squares)
+
+        f = row()
+        tk.Label(f, text="Reference for Find:", bg=BG, fg=MUTED, font=self.font).pack(side="left", padx=(0, S(8)))
+        first = tk.BooleanVar(value=False)
+        for text, value in (("By Subject", False), ("By First Annot", True)):
+            tk.Radiobutton(f, text=text, variable=first, value=value, **look).pack(side="left", padx=(0, S(8)))
+        contents = tk.BooleanVar()
+        tk.Checkbutton(f, text="+ Text to Contents", variable=contents, **look).pack(side="left")
+        f = row()
+        button(f, "Find Symbols", lambda: self.find_by_subject(turned=turned.get(), contents=contents.get(),
+                                                              first=first.get()))
+        turned = check(f, "Rotated + Mirrored")
+        button(row(), "Find Tags (Any Angle)", lambda: self.find_by_subject(tags=True, contents=contents.get(),
+                                                                           first=first.get()))
+        f = row()
+        button(f, "Insert Cover", lambda: self.cover_pdfs("Insert"))
+        button(f, "Replace Cover", lambda: self.cover_pdfs("Replace"))
+        button(f, "Unlock PDF", self.unlock_pdfs)
+        self.status = tk.Label(r, bg=BG, fg=MUTED, anchor="w", font=self.font)
+        self.status.pack(fill="x", padx=S(8), pady=(0, S(6)))
+        dark_titlebar(r)
+
+    # ---------------------------------------------------------------- the file list
+    def add(self, paths):
+        for p in map(os.path.abspath, paths):
+            if p.lower().endswith(".pdf") and os.path.isfile(p) and p not in self.files:
+                self.files.append(p)
+                self.list.insert("end", p)
+        self.flash("%d PDF(s)" % len(self.files))
+
+    def add_dialog(self):
+        self.add(filedialog.askopenfilenames(parent=self.root, filetypes=[("PDF", "*.pdf")]))
+
+    def remove(self, everything=False):
+        for i in reversed(range(len(self.files)) if everything else self.list.curselection()):
+            del self.files[i]
+            self.list.delete(i)
+        self.flash("%d PDF(s)" % len(self.files))
+
+    def selected(self):
+        """The picked rows, or every row when none is picked."""
+        rows = self.list.curselection() or range(len(self.files))
+        return [SimpleNamespace(path=self.files[i], is_dir=False) for i in rows if os.path.isfile(self.files[i])]
+
+    def flash(self, text, ms=0):
+        self.status.configure(text=text)
+
+    def refresh(self, quiet=False):
+        pass                                             # the list holds only paths
+
+    def close(self):
+        jobs = (getattr(self, "_sq_job", None), getattr(self, "_cover_job", None))
+        if any(j and j.is_alive() for j in jobs):
+            return self.flash("Still working: close when it has finished")
+        self.root.destroy()
+
+    # ---------------------------------------------------------------- the tools
+    def log_action(self, action, paths=(), dest="", note=""):
+        """One history row per file (one summary row for a big batch)."""
+        try:
+            paths = [str(p) for p in paths]
+            if len(paths) > 200:
+                paths = ["%d items, first: %s" % (len(paths), paths[0])]
+            stamp, tab = time.strftime("%Y-%m-%d %H:%M:%S"), self.doc.title
+            log_rows([(stamp, action, p, dest, tab, note) for p in paths or [""]])
+        except Exception:
+            pass                                           # the history must never break an action
+
+    def _square_ready(self):
+        """The selected PDFs, once PyMuPDF is there and no square job is running (else None)."""
+        pdfs = [e.path for e in self.selected() if e.path.lower().endswith(".pdf")]
+        if not pdfs:
+            self.flash("Select at least one PDF")
+        elif getattr(self, "_sq_job", None) and self._sq_job.is_alive():
+            self.flash("A square job is still running")
+        elif get_fitz(self.root):
+            return pdfs
+
+    def _square_job(self, action, pdfs, one, report=None):
+        """Run one(path, backup) -> (note, changed, extra) on every PDF in a thread (`one` copies the backup into
+        square_backups, only when it changes the file), then log, refresh, show the failures and call
+        report({path: extra})."""
+        results = {}
+        folder = os.path.join(DATA_DIR, "square_backups", time.strftime("%Y%m%d_%H%M%S"))
+
+        def work():
+            for n, p in enumerate(pdfs, 1):
+                backup = os.path.join(folder, "%03d_%s" % (n, os.path.basename(p)))
+                try:
+                    note, changed, extra = one(p, backup)
+                    results[p] = (backup if changed else "", note, extra)
+                except Exception as ex:                              # locked by Acrobat, damaged, read-only ...
+                    results[p] = ("", "FAILED: %s" % ex, None)
+
+        job = self._sq_job = threading.Thread(target=work)           # not a daemon: closing must not cut a save in half
+        job.start()
+        self.flash("%s: working on %d PDF(s)..." % (action, len(pdfs)), 600000)
+
+        def finish():
+            if job.is_alive():
+                return self.root.after(300, finish)
+            failed = []
+            for p in pdfs:
+                backup, note, _ = results.get(p, ("", "FAILED: no result", None))
+                self.log_action(action, [p], backup, note)
+                if note.startswith("FAILED"):
+                    failed.append("%s: %s" % (os.path.basename(p), note[8:]))
+            self.refresh(quiet=True)                                 # new size and date in the list
+            self.flash("%s: %d done, %d failed" % (action, len(pdfs) - len(failed), len(failed)), 9000)
+            if failed:
+                messagebox.showwarning(APP, "%d PDF(s) were not changed:\n\n%s" % (len(failed), "\n".join(failed[:10])),
+                                       parent=self.root)
+            if report:
+                report({p: r[2] for p, r in results.items()})
+
+        finish()
+
+    def squares_to_contents(self, only_empty=False, line_sep=" "):
+        """Copy the text under each Square annotation of the selected PDFs into its Contents.
+        only_empty: leave the squares that already have a comment alone. line_sep: what joins the lines."""
+        pdfs = self._square_ready()
+        if not pdfs:
+            return
+
+        def one(p, backup):
+            done, empty, kept = square_text_to_contents(p, backup, only_empty, line_sep)
+            note = "ok: %d filled, %d with no text under them" % (done, empty) if done or empty or kept else "no square annotations"
+            return note + (", %d already had a comment" % kept if kept else ""), done > 0, None
+
+        opts = [o for o in ("empty only" if only_empty else "", "lines with %s" % line_sep if line_sep != " " else "") if o]
+        self._square_job("Square text to contents" + (" (%s)" % ", ".join(opts) if opts else ""), pdfs, one)
+
+    def words_to_squares(self):
+        """Show the saved word list (words_to_squares.txt) to edit, put a Square (Contents = the word) on every
+        occurrence in the selected PDFs and list the words that were found nowhere."""
+        pdfs = self._square_ready()
+        if not pdfs:
+            return
+        def save_list(d):
+            return "saved %d" % save_words(clean_words(d.get_text()))
+
+        def load_list(d):                                            # replaces the box only; the saved list changes on Save/Run
+            path = filedialog.askopenfilename(parent=d, title="Load a word list", filetypes=TXT_TYPES)
+            if path:
+                new = load_words(path)
+                if not new:
+                    return "no words found in " + os.path.basename(path)
+                d.set_text("\n".join(new) + "\n")
+                return "loaded %d (not saved yet)" % len(new)
+
+        saved = "\n".join(load_words())
+        text = TextBoxDialog(self.root, "Words to Squares",
+                             "One word or phrase per line (not case sensitive).\nThe list is kept in %s in the data folder." % os.path.basename(WORDS_FILE),
+                             saved + "\n" if saved else "", ok="Run", extra=(("Load...", load_list), ("Save", save_list))).show()
+        if text is None:                                             # cancelled: the saved list stays as it was
+            return
+        words = clean_words(text)
+        try:
+            save_words(words)                                        # the list stays as you left it
+        except OSError as ex:
+            messagebox.showwarning(APP, "Could not save the word list:\n%s" % ex, parent=self.root)
+        if not words:
+            return self.flash("Words to squares: the list is empty")
+
+        def one(p, backup):
+            added, already, missing = squares_for_words(p, words, backup)
+            note = "ok: %d squares added" % added + (", %d already there" % already if already else "")
+            if missing:
+                note += ", not found %d of %d: %s%s" % (len(missing), len(words), " | ".join(missing[:10]), " ..." if len(missing) > 10 else "")
+            return note, added > 0, missing
+
+        def report(extras):
+            ok = [m for m in extras.values() if m is not None]       # missing-lists of the PDFs that worked (a failed one has None)
+            remaining = [w for w in words if all(w in m for m in ok)] if ok else []   # found in none of them
+            many, lines = len(pdfs) > 1, []
+            for p in pdfs:
+                if extras.get(p):
+                    lines += ([os.path.basename(p) + ":"] if many else []) + extras[p] + ([""] if many else [])
+            none_left = "nothing remaining: every word was found in at least one PDF"
+
+            def save_as(d):
+                if not remaining:
+                    return none_left
+                path = filedialog.asksaveasfilename(parent=d, title="Save the remaining words", defaultextension=".txt", filetypes=TXT_TYPES,
+                                                    initialdir=os.path.dirname(pdfs[0]), initialfile="words_remaining.txt")
+                if path:
+                    return "saved %d to %s" % (save_words(remaining, path), os.path.basename(path))
+
+            def use_list(d):
+                if not remaining:
+                    return none_left
+                old = load_words()
+                if [w.casefold() for w in old] == [w.casefold() for w in remaining]:
+                    return "already the saved word list"
+                if messagebox.askyesno(APP, "Replace the saved word list (%d words) with the %d remaining word%s?\n\nThe old list is kept as %s."
+                                       % (len(old), len(remaining), "" if len(remaining) == 1 else "s", os.path.basename(WORDS_PREV_FILE)), parent=d):
+                    if os.path.exists(WORDS_FILE):
+                        shutil.copy2(WORDS_FILE, WORDS_PREV_FILE)
+                    return "saved %d as the word list" % save_words(remaining)
+
+            if lines:
+                label = ("Not found per PDF. Remaining (found in none of them): %d" if many else "Not found in the PDF (%d):") % len(remaining)
+                TextBoxDialog(self.root, "Words not found", label, "\n".join(lines).strip(), readonly=True,
+                              extra=(("Save As...", save_as), ("Use as Word List", use_list))).show()
+            elif ok:
+                self.flash("Words to squares: all %d words found" % len(words), 9000)
+
+        self._square_job("Words to squares", pdfs, one, report)
+
+    def find_by_subject(self, tags=False, turned=False, contents=False, first=False):
+        """Ask for the subject(s) of the reference annotations, then mark every copy of their vector symbols
+        (tags=False) or every tag with the same pattern (tags=True) in the selected PDFs."""
+        pdfs = self._square_ready()
+        if not pdfs:
+            return
+        title = "Find Tags" if tags else "Find Symbols"
+        keep = None                                  # which annotations get their text into Contents
+        if first:                                    # the reference is the first annotation, no subject asked
+            seen = reference_annots(pdfs, [], tags)[1]
+            refs, _, bad = reference_annots(pdfs, list(seen), tags) if seen else ([], seen, [])
+            ref = next((r for r in refs if not (r["who"] == "found" or r["who"].endswith(" found"))), None)
+            if not ref:
+                return messagebox.showwarning(APP, "No annotation with %s under it in these PDFs.%s" % (
+                    "text" if tags else "a drawn symbol", "\n\n" + "\n".join(bad[:5]) if bad else ""), parent=self.root)
+            own, who = (ref["path"], ref["box"], ref["who"]), ref["who"] or "first annot"
+            refs, subjects = [dict(ref, who=who)], [who]
+
+            def keep(path, a):
+                subject = a.info["subject"].strip()
+                return subject == who + " found" or (path, a.rect, subject) == own
+        else:
+            saved = "\n".join(load_words(SUBJECTS_FILE))
+            text = TextBoxDialog(self.root, title, "Subject of the reference annotation(s), one per line:",
+                                 saved + "\n" if saved else "", ok="Next" if tags else "Run").show()
+            if text is None:
+                return
+            subjects = clean_words(text)
+            if not subjects:
+                return self.flash("%s: no subject entered" % title)
+            try:
+                save_words(subjects, SUBJECTS_FILE)
+            except OSError:
+                pass                                                     # only means it is not remembered
+            refs, seen, bad = reference_annots(pdfs, subjects, tags)
+            missing = [a for a in subjects if a.casefold() not in {x.casefold() for x in seen}]
+            if missing or not refs:
+                why = ("No annotation with subject: %s" % ", ".join(missing) if missing else
+                       "There is no %s under the annotation(s) with subject %s." % ("text" if tags else "vector graphic", ", ".join(subjects)))
+                return messagebox.showwarning(APP, "%s\n\nSubjects in the selected PDFs: %s%s" % (
+                    why, ", ".join(sorted(x for x in seen if x)) or "none", "\n\n" + "\n".join(bad[:5]) if bad else ""),
+                    parent=self.root)
+        if tags:
+            looks = {}
+            for ref in refs:
+                looks.setdefault(re.sub(r"\d", "#", ref["text"]), ref)
+            shown = TextBoxDialog(self.root, title, "Patterns to search (# = any digit, @ = any letter). Edit if needed:",
+                                  "\n".join(looks), ok="Run").show()
+            if shown is None:
+                return
+            styles = list(looks.values())
+            refs = [dict(styles[min(i, len(styles) - 1)], rx=tag_regex(p)) for i, p in enumerate(clean_words(shown))]
+            if not refs:
+                return self.flash("Find Tags: no pattern")
+
+        def one(p, backup):
+            try:
+                added, already = mark_matches(p, refs, backup, turned)
+                filled = subject_text_to_contents(p, subjects, backup, keep) if contents else 0
+            except Exception as ex:
+                raise RuntimeError(describe_error(ex))
+            note = "ok: %d marks added, %d already marked" % (added, already)
+            return note + (", %d filled with text" % filled if contents else ""), added + filled > 0, added
+
+        def report(extras):
+            total = sum(n or 0 for n in extras.values())
+            self.flash("%s: %d marks added" % (title, total), 9000)
+            if not total and not tags:
+                messagebox.showinfo(APP, "Nothing new was marked.\n\nLines and curves in your sample(s): %s\nA copy "
+                                    "needs all of them, at the same size and colour." %
+                                    ", ".join(str(len(r["template"])) for r in refs), parent=self.root)
+
+        if bad:
+            messagebox.showwarning(APP, "Could not read:\n\n" + "\n".join(bad[:5]), parent=self.root)
+        self._square_job(title + " by subject" + (" (rotated + mirrored)" if turned else "") + (" + text to contents" if contents else ""),
+                         pdfs, one, report)
+
+    def cover_pdfs(self, mode):
+        """Insert / Replace the <name>_DESIGN_1.pdf cover of the selected PDFs (Cover.ps1 + Acrobat)."""
+        action = mode + " cover"
+        if getattr(self, "_cover_job", None) and self._cover_job.is_alive():
+            return self.flash("A cover job is still running")
+        todo, nocover = [], []
+        for e in self.selected():
+            base, ext = os.path.splitext(e.path)
+            if ext.lower() != ".pdf" or base.lower().endswith("_design_1"):
+                continue                                     # not a PDF, or it is a cover itself
+            (todo if os.path.isfile(base + "_DESIGN_1.pdf") else nocover).append(e.path)
+        if nocover:
+            self.log_action(action, nocover, note="skipped: no _DESIGN_1.pdf next to it")
+        if not todo:
+            return self.flash("No selected PDF has a _DESIGN_1.pdf cover next to it")
+        try:
+            ensure_cover_script()
+        except OSError as ex:
+            return self.flash("Cannot write Cover.ps1: %s" % ex)
+        results, folder = {}, os.path.join(DATA_DIR, "cover_backups", time.strftime("%Y%m%d_%H%M%S"))
+
+        def work():
+            jobs = []
+            for n, p in enumerate(todo, 1):                  # safety copy first, never skipped
+                backup = os.path.join(folder, "%03d_%s" % (n, os.path.basename(p)))
+                try:
+                    os.makedirs(folder, exist_ok=True)
+                    shutil.copy2(p, backup)
+                    jobs.append((p, backup))
+                except OSError as ex:
+                    results[p] = ("", "skipped: backup failed (%s)" % ex)
+            if not jobs:
+                return
+            exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                               "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+            cmd = [exe, "-NoLogo", "-NoProfile", "-STA", "-ExecutionPolicy", "Bypass",
+                   "-File", COVER_SCRIPT, "-Mode", mode] + [p for p, _ in jobs]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL,
+                                      creationflags=0x08000000)          # no console window
+                raw = proc.stdout + proc.stderr
+            except OSError as ex:
+                raw = ("ERROR: cannot start PowerShell: %s" % ex).encode()
+            try:
+                text = raw.decode("oem", "replace")
+            except LookupError:
+                text = raw.decode("utf-8", "replace")
+            cur, error = None, ""
+            for line in text.splitlines():
+                head = re.match(r"\[(\d+)/\d+\]", line)
+                if head and 0 < int(head.group(1)) <= len(jobs):
+                    cur = jobs[int(head.group(1)) - 1]
+                elif line.startswith("ERROR:") and not error:
+                    error = line.strip()
+                elif cur and "done and saved" in line:
+                    results[cur[0]] = (cur[1], "ok")
+                elif cur and "FAILED" in line:
+                    results[cur[0]] = (cur[1], line.strip())
+            for p, backup in jobs:
+                results.setdefault(p, (backup, error or "no result from Acrobat"))
+
+        job = self._cover_job = threading.Thread(target=work)
+        job.start()
+        self.flash("%s: working on %d PDF(s), Acrobat may take a moment..." % (action, len(todo)), 600000)
+
+        def done():
+            if job.is_alive():
+                return self.root.after(300, done)
+            failed = []
+            for p in todo:
+                backup, note = results.get(p, ("", "no result"))
+                self.log_action(action, [p], backup, note)
+                if note != "ok":
+                    failed.append("%s: %s" % (os.path.basename(p), note))
+            self.refresh(quiet=True)                         # new size and date in the list
+            self.flash("%s: %d done, %d failed" % (action, len(todo) - len(failed), len(failed)), 9000)
+            if failed:
+                messagebox.showwarning(APP, "%d PDF(s) were not changed:\n\n%s" %
+                                       (len(failed), "\n".join(failed[:10])), parent=self.root)
+
+        done()
+
+    def unlock_pdfs(self):
+        """Unlock the selected PDFs in a thread (originals go to pdf_backups), then log and refresh."""
+        pdfs = [e.path for e in self.selected() if not e.is_dir and e.path.lower().endswith(".pdf")]
+        if not pdfs:
+            return self.flash("Select at least one PDF")
+        if getattr(self, "_sq_job", None) and self._sq_job.is_alive():
+            return self.flash("A PDF job is still running")
+        if not get_pikepdf(self.root):
+            return
+        results, folder = {}, os.path.join(DATA_DIR, "pdf_backups")
+
+        def work():
+            for p in pdfs:
+                try:
+                    backup = unlock_pdf(p, folder)
+                    results[p] = (backup, "ok: restrictions removed" if backup else "no restrictions")
+                except Exception as ex:
+                    why = "needs a password to open" if type(ex).__name__ == "PasswordError" else ex
+                    results[p] = ("", "FAILED: %s" % why)
+
+        job = self._sq_job = threading.Thread(target=work)       # not a daemon: never cut a save in half
+        job.start()
+        self.flash("Unlocking %d PDF(s)..." % len(pdfs), 600000)
+
+        def finish():
+            if job.is_alive():
+                return self.root.after(300, finish)
+            done, failed = 0, []
+            for p in pdfs:
+                backup, note = results.get(p, ("", "FAILED: no result"))
+                self.log_action("Unlock PDF", [p], backup, note)
+                done += bool(backup)
+                if note.startswith("FAILED"):
+                    failed.append("%s: %s" % (os.path.basename(p), note[8:]))
+            self.refresh(quiet=True)
+            self.flash("Unlock PDF: %d unlocked, %d had no restrictions, %d failed"
+                       % (done, len(pdfs) - done - len(failed), len(failed)), 9000)
+            if failed:
+                messagebox.showwarning(APP, "Not changed:\n\n" + "\n".join(failed[:10]), parent=self.root)
+
+        finish()
+
+
+def main():
+    enable_dpi()
+    os.makedirs(DATA_DIR, exist_ok=True)
+    warnings.filterwarnings("ignore", message=".*no rect available")
+    root = tk.Tk()
+    root.report_callback_exception = lambda *e: messagebox.showerror(APP, "%s: %s" % (e[0].__name__, e[1]))
+    app = App(root, sys.argv[1:])
+    root.protocol("WM_DELETE_WINDOW", app.close)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
